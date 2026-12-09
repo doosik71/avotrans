@@ -3,7 +3,9 @@ use std.io
 use std.process
 
 pub fn main() {
-    print(env.args())
+    for i in env.args() {
+        print(i)
+    }
     io.eprintln("diagnostic")
     process.exit(23)
 }

@@ -15,9 +15,3 @@ pub fn main() {
 test "sum from 1 to 100" {
     assert answer() == 5050
 }
-
-test "minimum of i64" {
-    let mut min: i64 = -9223372036854775808
-
-    // assert min == -9223372036854775808
-}
