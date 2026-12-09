@@ -1,0 +1,13 @@
+pub fn main() {
+    print(rust_fn_1_sum(i64(100)))
+}
+
+pub fn rust_fn_1_sum(rust_var_0_limit: i64) -> i64 {
+    let mut rust_var_1_total: i64 = i64(0)
+    let mut rust_var_2_number: i64 = i64(1)
+    while (rust_var_2_number <= rust_var_0_limit) {
+        rust_var_1_total = (rust_var_1_total + rust_var_2_number)
+        rust_var_2_number = (rust_var_2_number + i64(1))
+    }
+    return rust_var_1_total
+}

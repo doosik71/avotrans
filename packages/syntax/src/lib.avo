@@ -37,6 +37,28 @@ pub fn rust_source_location(source: str, span: SourceSpan) -> SourceLocation {
     return SourceLocation { line: line, column: column }
 }
 
+pub fn format_rust_diagnostic(file: str, source: str, diagnostic: RustDiagnostic) -> str {
+    let location = rust_source_location(source, diagnostic.span)
+    let code = match diagnostic.code {
+        RustErrorCode.Syntax => "E_SYNTAX"
+        RustErrorCode.Unsupported => "E_UNSUPPORTED"
+        RustErrorCode.Type => "E_TYPE"
+    }
+    let start = diagnostic.span.start
+    let end = diagnostic.span.end
+    let mut fragment = "<end of file>"
+    if start < source.len {
+        // A Unicode scalar occupies at most four bytes. Bound the preview before splitting it.
+        let preview_end = end.min(start + 320)
+        let characters = source.slice(start, preview_end).chars()
+        let preview = characters.slice(0, characters.len.min(80)).join("")
+        let escaped = preview.replace("\\", "\\\\").replace("`", "\\`").replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+        let suffix = if preview_end < end or characters.len > 80 { "…" } else { "" }
+        fragment = "`{escaped}{suffix}`"
+    }
+    return "{file}:{location.line}:{location.column}: [{code}] {diagnostic.message} at {fragment}"
+}
+
 pub enum RustTokenKind {
     Identifier
     Keyword

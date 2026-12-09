@@ -1,17 +1,116 @@
-pub fn answer() -> i64 {
-    let mut sum: i64 = 0
-    let mut number: i64 = 1
-    while number <= 100 {
-        sum += number
-        number += 1
+use avotrans_syntax as syntax
+use std.env
+use std.fs
+use std.io
+use std.path
+use std.time
+
+fn reserve_output_temp(output: str) -> Result<str, str> {
+    let parent = path.parent(output) ?? "."
+    // Joining to a bare Windows drive would make a drive-relative path absolute.
+    let directory = if path.separator() == "\\" and parent.len == 2 and parent.ends_with(":") { "{parent}." } else { parent }
+    let name = path.file_name(output) ?? ""
+    // Keep the destination distinct from the temporary name, including Windows short aliases.
+    let prefix = if name.to_lower().starts_with("a") { "zavotrans" } else { "avotrans" }
+    let stamp = time.unix_ms()
+    let mut attempt = 0
+    while attempt < 64 {
+        let temporary = path.to_native(path.join(directory, "{prefix}-{stamp}-{attempt}.tmp"))
+        let reservation = fs.write_new(temporary, "")
+        let failure = match reservation {
+            Ok(_) => { return Ok(temporary) }
+            Err(error) => error
+        }
+        if not failure.starts_with("AlreadyExists: ") {
+            return Err(failure)
+        }
+        attempt += 1
     }
-    return sum
+    return Err("could not reserve a temporary file in '{directory}'")
 }
 
-pub fn main() {
-    print(answer())
+fn publish_output(output: str, content: str) -> Result<(), str> {
+    let temporary = reserve_output_temp(output)?
+    let written = fs.write_text(temporary, content)
+    let failure = match written {
+        Ok(_) => {
+            let moved = fs.rename_new(temporary, output)
+            match moved {
+                Ok(_) => { return Ok(()) }
+                Err(error) => error
+            }
+        }
+        Err(error) => error
+    }
+    let removed = fs.remove_file(temporary)
+    let cleanup_error = match removed {
+        Ok(_) => ""
+        Err(error) => error
+    }
+    if cleanup_error != "" and not cleanup_error.starts_with("NotFound: ") {
+        io.eprintln("[E_IO] could not remove temporary file: {cleanup_error}")
+    }
+    return Err(failure)
 }
 
-test "sum from 1 to 100" {
-    assert answer() == 5050
+fn convert_file(input: str, output: str) -> str {
+    if fs.exists(output) {
+        return "[E_OUTPUT_EXISTS] output already exists: {output}"
+    }
+
+    let read = fs.read_text(input)
+    let source = match read {
+        Ok(text) => text
+        Err(error) => { return "[E_IO] could not read input: {error}" }
+    }
+    let conversion = syntax.convert_rust(source)
+    let content = match conversion {
+        Ok(text) => text
+        Err(diagnostic) => { return syntax.format_rust_diagnostic(input, source, diagnostic) }
+    }
+    let saved = publish_output(output, content)
+    let failure = match saved {
+        Ok(_) => ""
+        Err(error) => error
+    }
+    if failure.starts_with("AlreadyExists: ") {
+        return "[E_OUTPUT_EXISTS] output already exists: {output}"
+    }
+    if failure != "" {
+        return "[E_IO] could not write output '{output}': {failure}"
+    }
+    return ""
+}
+
+fn valid_arguments(args: [str]) -> bool {
+    if args.len != 4 or args[2] != "-o" {
+        return false
+    }
+    let input = args[1]
+    let output = args[3]
+    return input != "" and output != "" and input != "-o" and output != "-o"
+}
+
+pub fn main() -> i32 {
+    let args = env.args()
+    if not valid_arguments(args) {
+        io.eprintln("[E_ARGS] Usage: avotrans input.rs -o output.avo")
+        return 2
+    }
+    let failure = convert_file(args[1], args[3])
+    if failure != "" {
+        io.eprintln(failure)
+        return 1
+    }
+    return 0
+}
+
+test "CLI requires an input and an output after -o" {
+    assert valid_arguments(["avotrans", "한글 입력.rs", "-o", "다른 결과.avo"])
+    assert not valid_arguments(["avotrans"])
+    assert not valid_arguments(["avotrans", "input.rs", "-o"])
+    assert not valid_arguments(["avotrans", "input.rs", "-x", "output.avo"])
+    assert not valid_arguments(["avotrans", "input.rs", "-o", ""])
+    assert not valid_arguments(["avotrans", "input.rs", "-o", "-o"])
+    assert not valid_arguments(["avotrans", "input.rs", "-o", "output.avo", "extra"])
 }
