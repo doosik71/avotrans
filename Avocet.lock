@@ -7,5 +7,12 @@ lockfile_version = 1
 name = "avotrans"
 version = "0.1.0"
 source = "path:."
-checksum = "sha256:1384c79429356265d6128a2da6767aba3bda6bbee5b8cc275dcbb394f4040791"
+checksum = "sha256:92eaad35ba22dd6dde8129cf0d693344456bca6741df9a135e7cdcc77f1d1dae"
+dependencies = ["avotrans_syntax"]
+
+[[package]]
+name = "avotrans_syntax"
+version = "0.1.0"
+source = "path:packages/syntax"
+checksum = "sha256:f24500c07f6ac0461152fece613eddee7ed2434e76348cebac846b2172ef94fc"
 dependencies = []

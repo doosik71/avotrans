@@ -1,0 +1,1193 @@
+// Rust source ranges are half-open UTF-8 byte offsets.
+pub struct SourceSpan {
+    pub start: i64
+    pub end: i64
+}
+
+pub struct SourceLocation {
+    pub line: i64
+    pub column: i64
+}
+
+pub enum RustErrorCode {
+    Syntax
+    Unsupported
+}
+
+pub struct RustDiagnostic {
+    pub code: RustErrorCode
+    pub span: SourceSpan
+    pub message: str
+}
+
+pub fn rust_source_location(source: str, span: SourceSpan) -> SourceLocation {
+    let mut line = 1
+    let mut column = 1
+    for character in source.slice(0, span.start).chars() {
+        if character == "\n" {
+            line += 1
+            column = 1
+        } else {
+            column += 1
+        }
+    }
+    return SourceLocation { line: line, column: column }
+}
+
+pub enum RustTokenKind {
+    Identifier
+    Keyword
+    Integer
+    Boolean
+    String
+    Symbol
+    Unsupported
+    End
+}
+
+impl RustTokenKind {
+    // Avocet beta.3 compares enum allocations for ==. Match tags explicitly.
+    pub fn is(self, other: RustTokenKind) -> bool {
+        return match (self, other) {
+            (RustTokenKind.Identifier, RustTokenKind.Identifier) => true
+            (RustTokenKind.Keyword, RustTokenKind.Keyword) => true
+            (RustTokenKind.Integer, RustTokenKind.Integer) => true
+            (RustTokenKind.Boolean, RustTokenKind.Boolean) => true
+            (RustTokenKind.String, RustTokenKind.String) => true
+            (RustTokenKind.Symbol, RustTokenKind.Symbol) => true
+            (RustTokenKind.Unsupported, RustTokenKind.Unsupported) => true
+            (RustTokenKind.End, RustTokenKind.End) => true
+            _ => false
+        }
+    }
+}
+
+pub struct RustToken {
+    pub kind: RustTokenKind
+    pub text: str
+    pub span: SourceSpan
+}
+
+fn rust_syntax(span: SourceSpan, message: str) -> RustDiagnostic {
+    return RustDiagnostic { code: RustErrorCode.Syntax, span: span, message: message }
+}
+
+fn rust_unsupported(span: SourceSpan, message: str) -> RustDiagnostic {
+    return RustDiagnostic { code: RustErrorCode.Unsupported, span: span, message: message }
+}
+
+fn rust_space(c: str) -> bool {
+    return [" ", "\t", "\r", "\n", "\u{000B}", "\u{000C}", "\u{0085}", "\u{200E}", "\u{200F}", "\u{2028}", "\u{2029}"].contains(c)
+}
+
+fn rust_identifier_start(c: str) -> bool {
+    // Input is Rust 2021. Keep UTF-8 identifier spellings for later name resolution.
+    return c == "_" or (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c.len > 1 and not rust_space(c))
+}
+
+fn rust_digit(c: str) -> bool {
+    return c >= "0" and c <= "9"
+}
+
+fn rust_identifier_continue(c: str) -> bool {
+    return rust_identifier_start(c) or rust_digit(c)
+}
+
+fn rust_keyword(c: str) -> bool {
+    return [
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else",
+        "enum", "extern", "fn", "for", "if", "impl", "in", "let", "loop", "match",
+        "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static",
+        "struct", "super", "trait", "type", "unsafe", "use", "where", "while",
+        "abstract", "become", "box", "do", "final", "macro", "override", "priv",
+        "try", "typeof", "unsized", "virtual", "yield"
+    ].contains(c)
+}
+
+fn hex_digit(c: str) -> i64 {
+    if c == "" {
+        return -1
+    }
+    return "0123456789abcdef".find(c.to_lower()) ?? -1
+}
+
+struct RustLexer {
+    source: str
+    characters: [str]
+    index: i64
+    offset: i64
+}
+
+impl RustLexer {
+    fn peek(self, ahead: i64) -> str {
+        return self.characters.get(self.index + ahead) ?? ""
+    }
+
+    fn advance(mut self) {
+        self.offset += self.characters[self.index].len
+        self.index += 1
+    }
+
+    fn span(self, start: i64) -> SourceSpan {
+        return SourceSpan { start: start, end: self.offset }
+    }
+
+    fn token(self, start: i64, kind: RustTokenKind) -> RustToken {
+        return RustToken { kind: kind, text: self.source.slice(start, self.offset), span: self.span(start) }
+    }
+
+    fn skip_line(mut self) {
+        while self.peek(0) != "" and self.peek(0) != "\n" {
+            self.advance()
+        }
+    }
+
+    fn skip_comment(mut self) -> Result<bool, RustDiagnostic> {
+        let start = self.offset
+        self.advance()
+        self.advance()
+        let mut depth = 1
+        while self.peek(0) != "" {
+            let c = self.peek(0)
+            let next = self.peek(1)
+            self.advance()
+            if c == "/" and next == "*" {
+                self.advance()
+                depth += 1
+            } else if c == "*" and next == "/" {
+                self.advance()
+                depth -= 1
+                if depth == 0 {
+                    return Ok(true)
+                }
+            }
+        }
+        return Err(rust_syntax(self.span(start), "unterminated block comment"))
+    }
+
+    fn quoted(mut self, start: i64, delimiter: str) -> Result<bool, RustDiagnostic> {
+        self.advance()
+        while self.peek(0) != "" {
+            let c = self.peek(0)
+            self.advance()
+            if c == delimiter {
+                return Ok(true)
+            }
+            if c == "\\" and self.peek(0) != "" {
+                self.advance()
+            }
+        }
+        return Err(rust_syntax(self.span(start), "unterminated quoted literal"))
+    }
+
+    fn raw_hashes(self, prefix: i64) -> i64 {
+        if self.peek(prefix) != "r" {
+            return -1
+        }
+        let mut hashes = 0
+        while self.peek(prefix + 1 + hashes) == "#" {
+            hashes += 1
+        }
+        if self.peek(prefix + 1 + hashes) == "\"" {
+            return hashes
+        }
+        return -1
+    }
+
+    fn raw_string(mut self, start: i64, hashes: i64) -> Result<bool, RustDiagnostic> {
+        let mut opening = hashes + 2
+        while opening > 0 {
+            self.advance()
+            opening -= 1
+        }
+        while self.peek(0) != "" {
+            let c = self.peek(0)
+            self.advance()
+            if c == "\"" {
+                let mut found = 0
+                while found < hashes and self.peek(0) == "#" {
+                    self.advance()
+                    found += 1
+                }
+                if found == hashes {
+                    return Ok(true)
+                }
+            }
+        }
+        return Err(rust_syntax(self.span(start), "unterminated raw string literal"))
+    }
+
+    fn word(mut self, start: i64) -> RustToken {
+        if self.peek(0) == "r" and self.peek(1) == "#" and rust_identifier_start(self.peek(2)) {
+            self.advance()
+            self.advance()
+            while rust_identifier_continue(self.peek(0)) {
+                self.advance()
+            }
+            return self.token(start, RustTokenKind.Identifier)
+        }
+        while rust_identifier_continue(self.peek(0)) {
+            self.advance()
+        }
+        let word = self.source.slice(start, self.offset)
+        if word == "true" or word == "false" {
+            return self.token(start, RustTokenKind.Boolean)
+        }
+        if rust_keyword(word) {
+            return self.token(start, RustTokenKind.Keyword)
+        }
+        return self.token(start, RustTokenKind.Identifier)
+    }
+
+    fn number(mut self, start: i64) -> Result<RustToken, RustDiagnostic> {
+        let mut radix = 10
+        if self.peek(0) == "0" {
+            radix = match self.peek(1) {
+                "b" => 2
+                "o" => 8
+                "x" => 16
+                _ => 10
+            }
+        }
+        if radix != 10 {
+            self.advance()
+            self.advance()
+        }
+        let mut digits = 0
+        while self.peek(0) == "_" or rust_digit(self.peek(0)) or (radix == 16 and hex_digit(self.peek(0)) >= 0) {
+            let c = self.peek(0)
+            self.advance()
+            if c != "_" {
+                if hex_digit(c) >= radix {
+                    return Err(rust_syntax(self.span(start), "digit outside integer literal base"))
+                }
+                digits += 1
+            }
+        }
+        if digits == 0 {
+            return Err(rust_syntax(self.span(start), "expected digits in integer literal"))
+        }
+
+        let mut floating = false
+        if radix == 10 and self.peek(0) == "." and self.peek(1) != "." and not rust_identifier_start(self.peek(1)) {
+            floating = true
+            self.advance()
+            while rust_digit(self.peek(0)) or self.peek(0) == "_" {
+                self.advance()
+            }
+        }
+        if radix == 10 and (self.peek(0) == "e" or self.peek(0) == "E") {
+            floating = true
+            self.advance()
+            if self.peek(0) == "+" or self.peek(0) == "-" {
+                self.advance()
+            }
+            while rust_digit(self.peek(0)) or self.peek(0) == "_" {
+                self.advance()
+            }
+        }
+
+        let suffix_start = self.offset
+        while rust_identifier_continue(self.peek(0)) {
+            self.advance()
+        }
+        let suffix = self.source.slice(suffix_start, self.offset)
+        if floating or (suffix != "" and suffix != "i32" and suffix != "i64") {
+            return Ok(self.token(start, RustTokenKind.Unsupported))
+        }
+        return Ok(self.token(start, RustTokenKind.Integer))
+    }
+
+    fn symbol(mut self, start: i64) -> RustToken {
+        let c = self.peek(0)
+        let next = self.peek(1)
+        let pair = "{c}{next}"
+        self.advance()
+        if (pair == "<<" or pair == ">>" or pair == "..") and self.peek(1) == "=" {
+            self.advance()
+            self.advance()
+        } else if pair == ".." and self.peek(1) == "." {
+            self.advance()
+            self.advance()
+        } else if ["->", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=",
+                   "::", "=>", "..", "<<", ">>", "&=", "|=", "^="].contains(pair) {
+            self.advance()
+        }
+        return self.token(start, RustTokenKind.Symbol)
+    }
+}
+
+pub fn lex_rust(source: str) -> Result<[RustToken], RustDiagnostic> {
+    let mut lexer = RustLexer { source: source, characters: source.chars(), index: 0, offset: 0 }
+    let mut tokens: [RustToken] = []
+    if lexer.peek(0) == "\u{FEFF}" {
+        lexer.advance()
+    }
+    while lexer.peek(0) != "" {
+        let c = lexer.peek(0)
+        let next = lexer.peek(1)
+        let start = lexer.offset
+        if rust_space(c) {
+            lexer.advance()
+        } else if c == "/" and next == "/" {
+            lexer.skip_line()
+        } else if c == "/" and next == "*" {
+            let _closed = lexer.skip_comment()?
+        } else if c == "\"" {
+            let _closed = lexer.quoted(start, "\"")?
+            tokens.push(lexer.token(start, RustTokenKind.String))
+        } else if c == "'" and (next == "\\" or lexer.peek(2) == "'") {
+            let _closed = lexer.quoted(start, "'")?
+            tokens.push(lexer.token(start, RustTokenKind.Unsupported))
+        } else if rust_digit(c) {
+            tokens.push(lexer.number(start)?)
+        } else if rust_identifier_start(c) {
+            let prefix = if c == "b" or c == "c" { 1 } else { 0 }
+            let hashes = lexer.raw_hashes(prefix)
+            if hashes >= 0 {
+                if prefix == 1 {
+                    lexer.advance()
+                }
+                let _closed = lexer.raw_string(start, hashes)?
+                let kind = if prefix == 0 { RustTokenKind.String } else { RustTokenKind.Unsupported }
+                tokens.push(lexer.token(start, kind))
+            } else if prefix == 1 and (next == "\"" or (c == "b" and next == "'")) {
+                lexer.advance()
+                let _closed = lexer.quoted(start, next)?
+                tokens.push(lexer.token(start, RustTokenKind.Unsupported))
+            } else {
+                tokens.push(lexer.word(start))
+            }
+        } else {
+            tokens.push(lexer.symbol(start))
+        }
+    }
+    tokens.push(lexer.token(lexer.offset, RustTokenKind.End))
+    return Ok(tokens)
+}
+
+// Preserve Rust spelling and ranges for later type analysis and code generation.
+pub enum RustType {
+    I32
+    I64
+    Bool
+}
+
+pub struct TypeAnnotation {
+    pub kind: RustType
+    pub span: SourceSpan
+}
+
+pub struct RustParameter {
+    pub name: RustToken
+    pub mutable: bool
+    pub annotation: TypeAnnotation
+}
+
+pub struct RustFunction {
+    pub name: RustToken
+    pub public: bool
+    pub parameters: [RustParameter]
+    pub return_type: TypeAnnotation?
+    pub body: RustBlock
+    pub span: SourceSpan
+}
+
+pub struct RustProgram {
+    pub functions: [RustFunction]
+}
+
+pub struct RustBlock {
+    pub statements: [RustStatement]
+    pub tail: RustExpression?
+    pub span: SourceSpan
+}
+
+pub struct RustStatement {
+    pub kind: RustStatementKind
+    pub span: SourceSpan
+    pub semicolon: bool
+}
+
+pub enum RustStatementKind {
+    Empty
+    Let(RustToken, bool, TypeAnnotation?, RustExpression)
+    Assign(RustToken, RustToken, RustExpression)
+    Expression(RustExpression)
+    Return(RustExpression?)
+    If(RustExpression, RustBlock, RustStatement?)
+    While(RustExpression, RustBlock)
+    Block(RustBlock)
+    Break
+    Continue
+}
+
+pub struct RustExpression {
+    pub kind: RustExpressionKind
+    pub span: SourceSpan
+}
+
+pub enum RustExpressionKind {
+    Integer(RustToken)
+    Boolean(bool)
+    Name(RustToken)
+    Call(RustToken, [RustExpression])
+    Group(RustExpression)
+    Unary(RustToken, RustExpression)
+    Binary(RustExpression, RustToken, RustExpression)
+    PrintLiteral(RustToken)
+    PrintValue(RustToken, RustExpression)
+}
+
+fn string_escape(input: mut RustLexer, token: RustToken) -> Result<i64, RustDiagnostic> {
+    input.advance()
+    let c = input.peek(0)
+    input.advance()
+    if c == "\n" or (c == "\r" and input.peek(0) == "\n") {
+        while [" ", "\t", "\r", "\n"].contains(input.peek(0)) {
+            input.advance()
+        }
+        return Ok(-1)
+    }
+    if c == "x" {
+        let high = hex_digit(input.peek(0))
+        let low = hex_digit(input.peek(1))
+        if high < 0 or high > 7 or low < 0 {
+            return Err(rust_syntax(token.span, "expected two ASCII hex escape digits"))
+        }
+        input.advance()
+        input.advance()
+        return Ok(high * 16 + low)
+    }
+    if c == "u" and input.peek(0) == "{{" {
+        input.advance()
+        let mut count = 0
+        let mut codepoint = 0
+        while hex_digit(input.peek(0)) >= 0 or (count > 0 and input.peek(0) == "_") {
+            let digit = hex_digit(input.peek(0))
+            if digit >= 0 {
+                count += 1
+                if count > 6 {
+                    return Err(rust_syntax(token.span, "Unicode escape exceeds six digits"))
+                }
+                codepoint = codepoint * 16 + digit
+            }
+            input.advance()
+        }
+        if count == 0 or input.peek(0) != "}}" or codepoint > 1114111 or (codepoint >= 55296 and codepoint <= 57343) {
+            return Err(rust_syntax(token.span, "invalid Unicode escape"))
+        }
+        input.advance()
+        return Ok(codepoint)
+    }
+    return match c {
+        "0" => Ok(0)
+        "t" => Ok(9)
+        "n" => Ok(10)
+        "r" => Ok(13)
+        "\\" => Ok(92)
+        "\"" => Ok(34)
+        "'" => Ok(39)
+        _ => Err(rust_syntax(token.span, "invalid Rust string escape"))
+    }
+}
+
+struct RustPrintFormat {
+    placeholder_count: i64
+    character_count: i64
+}
+
+fn print_format(token: RustToken) -> Result<RustPrintFormat, RustDiagnostic> {
+    let raw = token.text.starts_with("r")
+    let opening = token.text.find("\"") ?? 0
+    let closing = if raw { token.text.len - opening } else { token.text.len - 1 }
+    let content = token.text.slice(opening + 1, closing)
+    let mut input = RustLexer { source: content, characters: content.chars(), index: 0, offset: 0 }
+    let mut pending_brace = 0
+    let mut placeholders = 0
+    let mut count = 0
+    while input.peek(0) != "" {
+        let c = input.peek(0)
+        let mut codepoint = 32
+        if not raw and c == "\\" {
+            codepoint = string_escape(input, token)?
+        } else {
+            input.advance()
+            if c == "\r" and input.peek(0) == "\n" {
+                input.advance()
+                codepoint = 10
+            } else if c == "\r" {
+                return Err(rust_syntax(token.span, "bare carriage return in string literal"))
+            } else if c == "{{" {
+                codepoint = 123
+            } else if c == "}}" {
+                codepoint = 125
+            } else if (c < " " and c != "\t" and c != "\n") or (c >= "\u{007F}" and c <= "\u{009F}") {
+                return Err(rust_unsupported(token.span, "unsupported control character in output string"))
+            }
+        }
+        if codepoint >= 0 {
+            if (codepoint < 32 and codepoint != 9 and codepoint != 10 and codepoint != 13) or (codepoint >= 127 and codepoint <= 159) {
+                return Err(rust_unsupported(token.span, "unsupported control character in output string"))
+            }
+            count += 1
+            if pending_brace == 0 {
+                if codepoint == 123 or codepoint == 125 {
+                    pending_brace = codepoint
+                }
+            } else {
+                if pending_brace == 123 and codepoint == 125 {
+                    placeholders += 1
+                } else if pending_brace != codepoint {
+                    return Err(rust_unsupported(token.span, "only the empty println placeholder is supported"))
+                }
+                pending_brace = 0
+            }
+        }
+    }
+    if pending_brace != 0 {
+        return Err(rust_syntax(token.span, "unmatched brace in println format string"))
+    }
+    return Ok(RustPrintFormat { placeholder_count: placeholders, character_count: count })
+}
+
+fn rust_binary_precedence(operator: str) -> i64 {
+    return match operator {
+        "||" => 1
+        "&&" => 2
+        "==" => 3
+        "!=" => 3
+        "<" => 3
+        "<=" => 3
+        ">" => 3
+        ">=" => 3
+        "+" => 4
+        "-" => 4
+        "*" => 5
+        "/" => 5
+        "%" => 5
+        _ => 0
+    }
+}
+
+fn rust_assignment(operator: str) -> bool {
+    return ["=", "+=", "-=", "*=", "/=", "%="].contains(operator)
+}
+
+fn rust_assignment_name(target: RustExpression) -> Result<RustToken, RustDiagnostic> {
+    return match target.kind {
+        RustExpressionKind.Name(name) => Ok(name)
+        RustExpressionKind.Group(inner) => rust_assignment_name(inner)
+        _ => Err(rust_unsupported(target.span, "assignment requires a variable"))
+    }
+}
+
+struct RustParser {
+    tokens: [RustToken]
+    index: i64
+}
+
+impl RustParser {
+    fn current(self) -> RustToken {
+        return self.tokens[self.index]
+    }
+
+    fn at(self, text: str) -> bool {
+        return self.current().text == text
+    }
+
+    fn take(mut self) -> RustToken {
+        let token = self.current()
+        if not token.kind.is(RustTokenKind.End) {
+            self.index += 1
+        }
+        return token
+    }
+
+    fn eat(mut self, text: str) -> bool {
+        if self.at(text) {
+            let _token = self.take()
+            return true
+        }
+        return false
+    }
+
+    fn span_from(self, start: i64) -> SourceSpan {
+        return SourceSpan { start: start, end: self.tokens[self.index - 1].span.end }
+    }
+
+    fn unexpected(self, message: str) -> RustDiagnostic {
+        let token = self.current()
+        if token.kind.is(RustTokenKind.Unsupported) or
+            (token.kind.is(RustTokenKind.Keyword) and not ["fn", "pub", "let", "mut", "if", "else", "while", "break", "continue", "return"].contains(token.text)) or
+            ["#", "&", "|", "^", "~", "@", "'", "::", ".", "..", "..=", "...", "<<", ">>", "<<=", ">>=", "&=", "|=", "^=", "?"].contains(token.text) {
+            return rust_unsupported(token.span, "unsupported Rust syntax: {token.text}")
+        }
+        return rust_syntax(token.span, message)
+    }
+
+    fn expect(mut self, text: str) -> Result<RustToken, RustDiagnostic> {
+        if self.at(text) {
+            return Ok(self.take())
+        }
+        return Err(self.unexpected("expected '{text}'"))
+    }
+
+    fn name(mut self) -> Result<RustToken, RustDiagnostic> {
+        let token = self.current()
+        if token.text == "_" {
+            return Err(rust_unsupported(token.span, "wildcard patterns are unsupported"))
+        }
+        if not token.kind.is(RustTokenKind.Identifier) {
+            return Err(self.unexpected("expected an identifier"))
+        }
+        return Ok(self.take())
+    }
+
+    fn type_annotation(mut self) -> Result<TypeAnnotation, RustDiagnostic> {
+        let token = self.current()
+        let kind = match token.text {
+            "i32" => RustType.I32
+            "i64" => RustType.I64
+            "bool" => RustType.Bool
+            _ => {
+                if token.kind.is(RustTokenKind.End) or [")", "}}", "{{", ";", "=", ","].contains(token.text) {
+                    return Err(rust_syntax(token.span, "expected a type annotation"))
+                }
+                return Err(rust_unsupported(token.span, "unsupported type; expected i32, i64, or bool"))
+            }
+        }
+        let _token = self.take()
+        return Ok(TypeAnnotation { kind: kind, span: token.span })
+    }
+
+    fn function(mut self) -> Result<RustFunction, RustDiagnostic> {
+        let start = self.current().span.start
+        let public = self.eat("pub")
+        if public and self.at("(") {
+            return Err(rust_unsupported(self.current().span, "restricted visibility is unsupported"))
+        }
+        if not self.at("fn") and not self.current().kind.is(RustTokenKind.End) and not self.at("}}") {
+            return Err(rust_unsupported(self.current().span, "only free function declarations are supported"))
+        }
+        let _fn = self.expect("fn")?
+        let name = self.name()?
+        if self.at("<") {
+            return Err(rust_unsupported(self.current().span, "generic functions are unsupported"))
+        }
+        let _open = self.expect("(")?
+        let mut parameters: [RustParameter] = []
+        let mut more = not self.at(")")
+        while more {
+            let mutable = self.eat("mut")
+            if self.at("(") or self.at("[") {
+                return Err(rust_unsupported(self.current().span, "destructuring parameters are unsupported"))
+            }
+            let name = self.name()?
+            let _colon = self.expect(":")?
+            let annotation = self.type_annotation()?
+            parameters.push(RustParameter { name: name, mutable: mutable, annotation: annotation })
+            more = self.eat(",") and not self.at(")")
+        }
+        let _close = self.expect(")")?
+        let mut return_type: TypeAnnotation? = none
+        if self.eat("->") {
+            return_type = Some(self.type_annotation()?)
+        }
+        let body = self.block()?
+        return Ok(RustFunction {
+            name: name, public: public, parameters: parameters, return_type: return_type,
+            body: body, span: self.span_from(start)
+        })
+    }
+
+    fn block(mut self) -> Result<RustBlock, RustDiagnostic> {
+        let open = self.expect("{{")?
+        let mut statements: [RustStatement] = []
+        let mut tail: RustExpression? = none
+        while not self.at("}}") {
+            let token = self.current()
+            if token.kind.is(RustTokenKind.End) or token.text == ")" or token.text == "]" {
+                return Err(rust_syntax(token.span, "expected '}}' to close block"))
+            }
+            let statement = self.statement()?
+            match statement.kind {
+                RustStatementKind.Expression(expression) => {
+                    if statement.semicolon {
+                        statements.push(statement)
+                    } else {
+                        tail = Some(expression)
+                    }
+                }
+                _ => { statements.push(statement) }
+            }
+        }
+        let _close = self.take()
+        return Ok(RustBlock { statements: statements, tail: tail, span: self.span_from(open.span.start) })
+    }
+
+    fn statement_end(mut self) -> Result<bool, RustDiagnostic> {
+        if self.eat(";") {
+            return Ok(true)
+        }
+        if self.at("}}") {
+            return Ok(false)
+        }
+        return Err(self.unexpected("expected ';' or '}}' after statement"))
+    }
+
+    fn if_statement(mut self) -> Result<RustStatementKind, RustDiagnostic> {
+        if self.at("let") {
+            return Err(rust_unsupported(self.current().span, "if let is unsupported"))
+        }
+        let condition = self.expression(1)?
+        let yes = self.block()?
+        let mut no: RustStatement? = none
+        if self.eat("else") {
+            let start = self.current().span.start
+            let alternative = if self.eat("if") {
+                self.if_statement()?
+            } else {
+                RustStatementKind.Block(self.block()?)
+            }
+            no = Some(RustStatement { kind: alternative, span: self.span_from(start), semicolon: false })
+        }
+        return Ok(RustStatementKind.If(condition, yes, no))
+    }
+
+    fn let_statement(mut self) -> Result<RustStatementKind, RustDiagnostic> {
+        let mutable = self.eat("mut")
+        if self.at("(") or self.at("[") {
+            return Err(rust_unsupported(self.current().span, "destructuring bindings are unsupported"))
+        }
+        let name = self.name()?
+        let mut annotation: TypeAnnotation? = none
+        if self.eat(":") {
+            annotation = Some(self.type_annotation()?)
+        }
+        if self.at(";") {
+            return Err(rust_unsupported(self.current().span, "let bindings require an initializer"))
+        }
+        let _equals = self.expect("=")?
+        let initializer = self.expression(1)?
+        if self.at("else") {
+            return Err(rust_unsupported(self.current().span, "let else is unsupported"))
+        }
+        let _semicolon = self.expect(";")?
+        return Ok(RustStatementKind.Let(name, mutable, annotation, initializer))
+    }
+
+    fn statement(mut self) -> Result<RustStatement, RustDiagnostic> {
+        let start = self.current().span.start
+        let mut semicolon = false
+        let kind = if self.eat(";") {
+            semicolon = true
+            RustStatementKind.Empty
+        } else if self.eat("let") {
+            let binding = self.let_statement()?
+            semicolon = true
+            binding
+        } else if self.eat("if") {
+            let branch = self.if_statement()?
+            semicolon = self.eat(";")
+            branch
+        } else if self.eat("while") {
+            if self.at("let") {
+                return Err(rust_unsupported(self.current().span, "while let is unsupported"))
+            }
+            let condition = self.expression(1)?
+            let body = self.block()?
+            semicolon = self.eat(";")
+            RustStatementKind.While(condition, body)
+        } else if self.at("{{") {
+            let body = self.block()?
+            semicolon = self.eat(";")
+            RustStatementKind.Block(body)
+        } else if self.eat("return") {
+            let mut value: RustExpression? = none
+            if not self.at(";") and not self.at("}}") {
+                value = Some(self.expression(1)?)
+            }
+            semicolon = self.statement_end()?
+            RustStatementKind.Return(value)
+        } else if self.at("break") or self.at("continue") {
+            let control = self.take()
+            if not [";", "}}", ")", "]", ""].contains(self.current().text) {
+                return Err(rust_unsupported(self.current().span, "loop labels and break values are unsupported"))
+            }
+            semicolon = self.statement_end()?
+            if control.text == "break" { RustStatementKind.Break } else { RustStatementKind.Continue }
+        } else {
+            let value = self.expression(1)?
+            if rust_assignment(self.current().text) {
+                let operator = self.take()
+                let name = rust_assignment_name(value)?
+                let right = self.expression(1)?
+                semicolon = self.statement_end()?
+                RustStatementKind.Assign(name, operator, right)
+            } else {
+                semicolon = self.statement_end()?
+                RustStatementKind.Expression(value)
+            }
+        }
+        return Ok(RustStatement { kind: kind, span: self.span_from(start), semicolon: semicolon })
+    }
+
+    fn expression(mut self, min_precedence: i64) -> Result<RustExpression, RustDiagnostic> {
+        let mut left = self.prefix()?
+        let mut comparison = false
+        let mut precedence = rust_binary_precedence(self.current().text)
+        while precedence >= min_precedence {
+            let operator = self.take()
+            if precedence == 3 {
+                if comparison {
+                    return Err(rust_syntax(operator.span, "comparison operators cannot be chained"))
+                }
+                comparison = true
+            }
+            let right = self.expression(precedence + 1)?
+            let span = SourceSpan { start: left.span.start, end: right.span.end }
+            left = RustExpression { kind: RustExpressionKind.Binary(left, operator, right), span: span }
+            precedence = rust_binary_precedence(self.current().text)
+        }
+        return Ok(left)
+    }
+
+    fn prefix(mut self) -> Result<RustExpression, RustDiagnostic> {
+        let start = self.current().span.start
+        let kind = self.primary()?
+        if self.at("[") or self.at("(") {
+            return Err(rust_unsupported(self.current().span, "only direct calls and variable access are supported"))
+        }
+        return Ok(RustExpression { kind: kind, span: self.span_from(start) })
+    }
+
+    fn primary(mut self) -> Result<RustExpressionKind, RustDiagnostic> {
+        let token = self.current()
+        if token.text == "-" or token.text == "!" {
+            let operator = self.take()
+            return Ok(RustExpressionKind.Unary(operator, self.prefix()?))
+        }
+        if self.eat("(") {
+            if self.at(")") {
+                return Err(rust_unsupported(self.current().span, "unit expressions are unsupported"))
+            }
+            let value = self.expression(1)?
+            if self.at(",") {
+                return Err(rust_unsupported(self.current().span, "tuple expressions are unsupported"))
+            }
+            let _close = self.expect(")")?
+            return Ok(RustExpressionKind.Group(value))
+        }
+        if token.kind.is(RustTokenKind.Integer) {
+            return Ok(RustExpressionKind.Integer(self.take()))
+        }
+        if token.kind.is(RustTokenKind.Boolean) {
+            let literal = self.take()
+            return Ok(RustExpressionKind.Boolean(literal.text == "true"))
+        }
+        if token.kind.is(RustTokenKind.Identifier) {
+            let name = self.name()?
+            if self.eat("!") {
+                if name.text != "println" and name.text != "r#println" {
+                    return Err(rust_unsupported(name.span, "unsupported macro"))
+                }
+                return self.println_call()
+            }
+            if self.eat("(") {
+                let mut arguments: [RustExpression] = []
+                let mut more = not self.at(")")
+                while more {
+                    arguments.push(self.expression(1)?)
+                    more = self.eat(",") and not self.at(")")
+                }
+                let _close = self.expect(")")?
+                return Ok(RustExpressionKind.Call(name, arguments))
+            }
+            return Ok(RustExpressionKind.Name(name))
+        }
+        if token.kind.is(RustTokenKind.String) or ["if", "{{", "[", "&&", "||", "fn", "pub"].contains(token.text) {
+            return Err(rust_unsupported(token.span, "unsupported Rust expression"))
+        }
+        return Err(self.unexpected("expected an expression"))
+    }
+
+    fn println_call(mut self) -> Result<RustExpressionKind, RustDiagnostic> {
+        if self.at("{{") or self.at("[") {
+            return Err(rust_unsupported(self.current().span, "println requires parentheses"))
+        }
+        let _open = self.expect("(")?
+        let token = self.current()
+        if token.kind.is(RustTokenKind.End) {
+            return Err(rust_syntax(token.span, "unclosed println invocation"))
+        }
+        if not token.kind.is(RustTokenKind.String) {
+            return Err(rust_unsupported(token.span, "println requires a format string literal"))
+        }
+        let _literal = self.take()
+        let format = print_format(token)?
+        let comma = self.eat(",")
+        if comma and not self.at(")") {
+            if format.placeholder_count != 1 or format.character_count != 2 {
+                return Err(rust_unsupported(token.span, "println with an argument requires exactly one empty placeholder"))
+            }
+            let value = self.expression(1)?
+            if self.eat(",") and not self.at(")") {
+                return Err(rust_unsupported(self.current().span, "println supports only one argument"))
+            }
+            let _close = self.expect(")")?
+            return Ok(RustExpressionKind.PrintValue(token, value))
+        }
+        if format.placeholder_count != 0 {
+            return Err(rust_syntax(token.span, "println placeholder requires an argument"))
+        }
+        let _close = self.expect(")")?
+        return Ok(RustExpressionKind.PrintLiteral(token))
+    }
+}
+
+pub fn parse_rust(source: str) -> Result<RustProgram, RustDiagnostic> {
+    let tokens = lex_rust(source)?
+    let mut parser = RustParser { tokens: tokens, index: 0 }
+    let mut functions: [RustFunction] = []
+    while not parser.current().kind.is(RustTokenKind.End) {
+        functions.push(parser.function()?)
+    }
+    return Ok(RustProgram { functions: functions })
+}
+
+test "Rust lexer skips nested comments and keeps UTF-8 byte ranges" {
+    let source = "// 주석\r\n/* a /* b */ c */\r\nfn 한글() {{ x += 0xff_i64; x != 0 && x >= 1 || false }}"
+    match lex_rust(source) {
+        Ok(tokens) => {
+            assert tokens[0].kind.is(RustTokenKind.Keyword)
+            assert tokens[0].text == "fn"
+            assert tokens[1].kind.is(RustTokenKind.Identifier)
+            assert tokens[1].text == "한글"
+            assert tokens[1].span.end - tokens[1].span.start == 6
+            let location = rust_source_location(source, tokens[1].span)
+            assert location.line == 3
+            assert location.column == 4
+            assert tokens[6].text == "+="
+            assert tokens[7].kind.is(RustTokenKind.Integer)
+            assert tokens[7].text == "0xff_i64"
+            assert tokens[10].text == "!="
+            assert tokens[12].text == "&&"
+            assert tokens[14].text == ">="
+            assert tokens[16].text == "||"
+            assert tokens[17].kind.is(RustTokenKind.Boolean)
+            let end = tokens[tokens.len - 1]
+            assert end.kind.is(RustTokenKind.End)
+            assert end.span.start == source.len
+            assert end.span.end == source.len
+        }
+        Err(error) => {
+            print(error.message)
+            assert false
+        }
+    }
+}
+
+test "Rust parser accepts a minimal main function" {
+    match parse_rust("fn main() {{}}") {
+        Ok(program) => {
+            assert program.functions.len == 1
+            let function = program.functions[0]
+            assert function.name.text == "main"
+            assert not function.public
+            assert function.parameters.len == 0
+            assert function.body.statements.len == 0
+            assert function.body.span.start == 10
+            assert function.body.span.end == 12
+        }
+        Err(error) => {
+            print(error.message)
+            assert false
+        }
+    }
+}
+
+fn binary_parts(expression: RustExpression, operator: str) -> (RustExpression, RustExpression) {
+    match expression.kind {
+        RustExpressionKind.Binary(left, token, right) => {
+            assert token.text == operator
+            return (left, right)
+        }
+        _ => {
+            assert false
+            return (expression, expression)
+        }
+    }
+}
+
+test "Rust parser preserves precedence, grouping, associativity and the tail expression" {
+    let source = "pub fn calc(a: i64,) -> bool {{ calc(a,); !false || (a - 2 - 3) + 4 * -5 >= 6 && true }}"
+    match parse_rust(source) {
+        Ok(program) => {
+            let function = program.functions[0]
+            assert function.public
+            match function.parameters[0].annotation.kind {
+                RustType.I64 => {}
+                _ => { assert false }
+            }
+            assert function.body.statements.len == 1
+            assert function.body.statements[0].semicolon
+            match function.body.tail {
+                Some(tail) => {
+                    assert source.slice(tail.span.start, tail.span.end) == "!false || (a - 2 - 3) + 4 * -5 >= 6 && true"
+                    let disjunction = binary_parts(tail, "||")
+                    match disjunction.0.kind {
+                        RustExpressionKind.Unary(operator, _) => { assert operator.text == "!" }
+                        _ => { assert false }
+                    }
+                    let conjunction = binary_parts(disjunction.1, "&&")
+                    let comparison = binary_parts(conjunction.0, ">=")
+                    let sum = binary_parts(comparison.0, "+")
+                    let product = binary_parts(sum.1, "*")
+                    match product.1.kind {
+                        RustExpressionKind.Unary(operator, _) => { assert operator.text == "-" }
+                        _ => { assert false }
+                    }
+                    match sum.0.kind {
+                        RustExpressionKind.Group(subtraction) => {
+                            let parts = binary_parts(subtraction, "-")
+                            let _left = binary_parts(parts.0, "-")
+                        }
+                        _ => { assert false }
+                    }
+                }
+                none => { assert false }
+            }
+        }
+        Err(error) => {
+            print(error.message)
+            assert false
+        }
+    }
+}
+
+test "Rust parser handles bindings, assignment, control flow and output" {
+    let source = [
+        "fn main() {{",
+        "    let mut n: i32 = 0b1;",
+        "    while n < 10 {{",
+        "        (n) += 1;",
+        "        if n == 3 {{ continue; }} else if n == 8 {{ break }} else {{ println!(\"{{}}\", n); }}",
+        "    }}",
+        "    println!(\"한글 /* 문자열 */ \\\"인용\\\" \\t {{{{ok}}}}\",);",
+        "    println!(r#\"raw \"quote\" {{{{ok}}}}\"#);",
+        "    println!(\"\\u{{7B}}\\x7D\", true,);",
+        "    return;",
+        "}}"
+    ].join("\n")
+    match parse_rust(source) {
+        Ok(program) => {
+            let statements = program.functions[0].body.statements
+            assert statements.len == 6
+            match statements[0].kind {
+                RustStatementKind.Let(name, mutable, _, _) => {
+                    assert name.text == "n"
+                    assert mutable
+                }
+                _ => { assert false }
+            }
+            match statements[1].kind {
+                RustStatementKind.While(_, body) => {
+                    match body.statements[0].kind {
+                        RustStatementKind.Assign(name, operator, _) => {
+                            assert name.text == "n"
+                            assert operator.text == "+="
+                        }
+                        _ => { assert false }
+                    }
+                    match body.statements[1].kind {
+                        RustStatementKind.If(_, yes, Some(no)) => {
+                            match yes.statements[0].kind {
+                                RustStatementKind.Continue => {}
+                                _ => { assert false }
+                            }
+                            match no.kind {
+                                RustStatementKind.If(_, branch, Some(_)) => {
+                                    match branch.statements[0].kind {
+                                        RustStatementKind.Break => {}
+                                        _ => { assert false }
+                                    }
+                                    assert not branch.statements[0].semicolon
+                                }
+                                _ => { assert false }
+                            }
+                        }
+                        _ => { assert false }
+                    }
+                }
+                _ => { assert false }
+            }
+            match statements[2].kind {
+                RustStatementKind.Expression(expression) => {
+                    match expression.kind {
+                        RustExpressionKind.PrintLiteral(format) => {
+                            assert format.text.contains("/* 문자열 */")
+                            assert format.text.contains("\\t")
+                        }
+                        _ => { assert false }
+                    }
+                }
+                _ => { assert false }
+            }
+            match statements[4].kind {
+                RustStatementKind.Expression(expression) => {
+                    match expression.kind {
+                        RustExpressionKind.PrintValue(_, value) => {
+                            match value.kind {
+                                RustExpressionKind.Boolean(literal) => { assert literal }
+                                _ => { assert false }
+                            }
+                        }
+                        _ => { assert false }
+                    }
+                }
+                _ => { assert false }
+            }
+        }
+        Err(error) => {
+            print(error.message)
+            assert false
+        }
+    }
+}
+
+fn assert_rust_error(source: str, code: RustErrorCode, fragment: str, line: i64, column: i64) {
+    match parse_rust(source) {
+        Ok(_) => { assert false }
+        Err(error) => {
+            match (error.code, code) {
+                (RustErrorCode.Syntax, RustErrorCode.Syntax) => {}
+                (RustErrorCode.Unsupported, RustErrorCode.Unsupported) => {}
+                _ => { assert false }
+            }
+            assert source.slice(error.span.start, error.span.end) == fragment
+            let location = rust_source_location(source, error.span)
+            assert location.line == line
+            assert location.column == column
+        }
+    }
+}
+
+test "Rust diagnostics locate missing delimiters and unterminated tokens" {
+    assert_rust_error("fn main() {{\r\n  let x = 1;\r\n", RustErrorCode.Syntax, "", 3, 1)
+    assert_rust_error("fn main() {{\n  )\n}}", RustErrorCode.Syntax, ")", 2, 3)
+    assert_rust_error("fn main() {{ /* 한글", RustErrorCode.Syntax, "/* 한글", 1, 13)
+    assert_rust_error("fn main() {{ println!(\"한글", RustErrorCode.Syntax, "\"한글", 1, 22)
+    assert_rust_error("fn main() {{ println!(", RustErrorCode.Syntax, "", 1, 22)
+    assert_rust_error("fn main() {{ let x = 1 + ; }}", RustErrorCode.Syntax, ";", 1, 25)
+}
+
+test "Rust diagnostics locate unsupported syntax and output strings" {
+    assert_rust_error("fn main() {{\r\n  let 한 = 1; for x in 0..한 {{}}\r\n}}", RustErrorCode.Unsupported, "for", 2, 14)
+    assert_rust_error("fn main() {{ eprintln!(\"x\"); }}", RustErrorCode.Unsupported, "eprintln", 1, 13)
+    assert_rust_error("fn main() {{ println!(\"\\0\"); }}", RustErrorCode.Unsupported, "\"\\0\"", 1, 22)
+    assert_rust_error("fn main() {{ println!(\"x{{}}\", 1); }}", RustErrorCode.Unsupported, "\"x{{}}\"", 1, 22)
+    assert_rust_error("fn f(x: u32) {{}}", RustErrorCode.Unsupported, "u32", 1, 9)
+    assert_rust_error("fn main() {{ let x = 1.0; }}", RustErrorCode.Unsupported, "1.0", 1, 21)
+    assert_rust_error("fn main() {{ let x = if true {{ 1 }} else {{ 2 }}; }}", RustErrorCode.Unsupported, "if", 1, 21)
+}

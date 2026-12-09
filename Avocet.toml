@@ -3,4 +3,9 @@ name = "avotrans"
 version = "0.1.0"
 edition = "2026"
 
+[workspace]
+members = [".", "packages/syntax"]
+default-member = "avotrans"
+
 [dependencies]
+avotrans_syntax = { path = "packages/syntax" }
