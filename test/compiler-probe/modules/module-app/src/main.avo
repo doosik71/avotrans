@@ -1,0 +1,5 @@
+use module_helper
+
+pub fn main() {
+    print(module_helper.value())
+}

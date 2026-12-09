@@ -1,0 +1,36 @@
+use c "cli_probe.h" as platform
+use std.fs
+
+pub fn main() -> i32 {
+    let raw = ffi { platform.probe_arg(1) } ?? return 2
+    let mode = ffi { ffi.c_str_view(raw).to_owned() }
+    let raw_path = ffi { platform.probe_arg(2) } ?? return 2
+    let source = ffi { ffi.c_str_view(raw_path).to_owned() }
+    let raw_target = ffi { platform.probe_arg(3) } ?? return 2
+    let target = ffi { ffi.c_str_view(raw_target).to_owned() }
+    if mode == "move" {
+        let raw_temp = ffi { platform.probe_reserve_temp(source.as_c_str()) } ?? return 3
+        let temporary = ffi { ffi.c_str_view(raw_temp).to_owned() }
+        if not fs.exists(temporary) {
+            return 4
+        }
+        match fs.write_text(temporary, "새 내용\n") {
+            Ok(_) => {},
+            Err(_) => {
+                let cleanup = fs.remove_file(temporary)
+                return 5
+            }
+        }
+        let status = ffi { platform.probe_move(temporary.as_c_str(), target.as_c_str()) }
+        if status == 0 {
+            print("moved")
+            return 0
+        }
+        let cleanup = fs.remove_file(temporary)
+        let message = "이동 실패 {status}\n"
+        let ignored = ffi { platform.probe_stderr(message.as_c_str()) }
+        return 23
+    }
+    print("{mode}|{source}|{target}")
+    return 0
+}

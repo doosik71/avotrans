@@ -1,0 +1,9 @@
+use std.env
+use std.io
+use std.process
+
+pub fn main() {
+    print(env.args())
+    io.eprintln("diagnostic")
+    process.exit(23)
+}

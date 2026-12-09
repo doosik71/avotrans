@@ -1,0 +1,27 @@
+fn touched() -> bool {
+    print("rhs")
+    return true
+}
+
+pub fn main() {
+    print(false and touched())
+    print(true or touched())
+    print(true and touched())
+    print(not false)
+    let a: i32 = -7
+    let b: i32 = 3
+    print(a / b)
+    print(a % b)
+    print(-a / -b)
+    print(-a % -b)
+    let min32: i32 = -2147483648
+    let max32: i32 = 2147483647
+    let min64: i64 = (-9223372036854775807 - 1)
+    let max64: i64 = 9223372036854775807
+    print(min32)
+    print(max32)
+    print(min64)
+    print(max64)
+    print("한글 {{ok}}\t\"\n끝\\")
+    print("")
+}

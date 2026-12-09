@@ -1,0 +1,37 @@
+use std.fs
+use std.path
+
+pub fn main() {
+    let root = "."
+    let input = path.join(root, "한글 입력.rs")
+    let temporary = path.join(root, "한글 임시.tmp")
+    let output = path.join(root, "한글 출력.avo")
+    let content = match fs.read_text(input) {
+        Ok(value) => value,
+        Err(error) => {
+            print(error)
+            return
+        }
+    }
+    print(content == "가\r\n나\n끝")
+    match fs.write_text(temporary, content) {
+        Ok(_) => print("write ok"),
+        Err(error) => {
+            print(error)
+            return
+        }
+    }
+    match fs.rename(temporary, output) {
+        Ok(_) => print("rename ok"),
+        Err(error) => print(error)
+    }
+    print(fs.exists(temporary))
+    match fs.read_text(output) {
+        Ok(value) => print(value == content),
+        Err(error) => print(error)
+    }
+    match fs.read_text(path.join(root, "missing.rs")) {
+        Ok(_) => print("unexpected success"),
+        Err(error) => print(error.starts_with("NotFound: "))
+    }
+}

@@ -1,0 +1,23 @@
+pub fn answer() -> i64 {
+    let mut sum: i64 = 0
+    let mut number: i64 = 1
+    while number <= 100 {
+        sum += number
+        number += 1
+    }
+    return sum
+}
+
+pub fn main() {
+    print(answer())
+}
+
+test "sum from 1 to 100" {
+    assert answer() == 5050
+}
+
+test "minimum of i64" {
+    let mut min: i64 = -9223372036854775808
+
+    // assert min == -9223372036854775808
+}

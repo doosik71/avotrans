@@ -1,0 +1,4 @@
+pub fn main(args: [str]) -> i32 {
+    print(args.len())
+    return 23
+}
