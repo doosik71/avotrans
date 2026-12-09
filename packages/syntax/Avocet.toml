@@ -2,3 +2,6 @@
 name = "avotrans_syntax"
 version = "0.1.0"
 edition = "2026"
+
+[dependencies]
+avotrans_unicode = { path = "../unicode" }

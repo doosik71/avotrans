@@ -4,7 +4,7 @@ avotrans는 Rust 소스 코드(`.rs`)를 Avocet 코드(`.avo`)로 변환하는 �
 
 ## 현재 상태
 
-예제 프로그램은 1부터 100까지의 합인 `5050`을 출력합니다. Rust 소스를 토큰과 구문 트리로 분석하는 기능은 `avotrans_syntax` 라이브러리에 있습니다. 타입 분석과 Avocet 코드 생성은 개발 예정입니다.
+예제 프로그램은 1부터 100까지의 합인 `5050`을 출력합니다. `avotrans_syntax.convert_rust(source)`는 지원 범위의 Rust 소스를 받아 Avocet 코드 또는 소스 진단을 반환합니다. 변환기를 파일에 연결하는 CLI는 개발 예정입니다.
 
 ## 실행 및 테스트
 
@@ -23,7 +23,8 @@ Windows용 Avocet 컴파일러는 `avocet/avocet.exe`에 있습니다. 프로젝
 | 경로 | 용도 |
 | --- | --- |
 | `src/main.avo` | `avotrans` 실행 패키지의 진입점과 예제 테스트 |
-| `packages/syntax/src/lib.avo` | `avotrans_syntax` 라이브러리의 렉서, 파서, 구문 트리, 소스 진단과 인라인 테스트 |
+| `packages/syntax/src/lib.avo` | 렉서, 파서, 타입 분석, Avocet 코드 생성, 소스 진단과 인라인 테스트 |
+| `packages/unicode/src/lib.avo` | Rust 식별자의 유니코드 정규화 |
 | `Avocet.toml` | 워크스페이스 구성과 로컬 패키지 의존성 |
 | `avocet/` | 로컬 Avocet 컴파일 환경 |
 | `docs/spec/` | Avocet 언어 명세와 문법 참고 자료 |

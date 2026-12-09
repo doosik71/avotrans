@@ -5,3 +5,4 @@
 /test/compiler-probe/modules/**/Avocet.lock
 /test/compiler-probe/modules/**/target/
 PROMPTS.md
+commit_message.txt

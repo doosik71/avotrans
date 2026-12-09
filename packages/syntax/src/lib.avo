@@ -1,3 +1,5 @@
+use avotrans_unicode as unicode
+
 // Rust source ranges are half-open UTF-8 byte offsets.
 pub struct SourceSpan {
     pub start: i64
@@ -12,6 +14,7 @@ pub struct SourceLocation {
 pub enum RustErrorCode {
     Syntax
     Unsupported
+    Type
 }
 
 pub struct RustDiagnostic {
@@ -495,6 +498,31 @@ fn string_escape(input: mut RustLexer, token: RustToken) -> Result<i64, RustDiag
 struct RustPrintFormat {
     placeholder_count: i64
     character_count: i64
+    avocet_literal: str
+}
+
+fn avocet_scalar(codepoint: i64) -> str {
+    return match codepoint {
+        9 => "\\t"
+        10 => "\\n"
+        13 => "\\r"
+        34 => "\\\""
+        92 => "\\\\"
+        123 => "{{"
+        125 => "}}"
+        _ => {
+            let hex = "0123456789abcdef"
+            let mut value = codepoint
+            let mut digits = ""
+            while value > 0 {
+                let digit = value % 16
+                let character = hex.slice(digit, digit + 1)
+                digits = "{character}{digits}"
+                value /= 16
+            }
+            return "\\u{{{digits}}}"
+        }
+    }
 }
 
 fn print_format(token: RustToken) -> Result<RustPrintFormat, RustDiagnostic> {
@@ -506,9 +534,10 @@ fn print_format(token: RustToken) -> Result<RustPrintFormat, RustDiagnostic> {
     let mut pending_brace = 0
     let mut placeholders = 0
     let mut count = 0
+    let mut output: [str] = ["\""]
     while input.peek(0) != "" {
         let c = input.peek(0)
-        let mut codepoint = 32
+        let mut codepoint = -2
         if not raw and c == "\\" {
             codepoint = string_escape(input, token)?
         } else {
@@ -522,15 +551,24 @@ fn print_format(token: RustToken) -> Result<RustPrintFormat, RustDiagnostic> {
                 codepoint = 123
             } else if c == "}}" {
                 codepoint = 125
+            } else if c == "\"" {
+                codepoint = 34
+            } else if c == "\\" {
+                codepoint = 92
+            } else if c == "\t" {
+                codepoint = 9
+            } else if c == "\n" {
+                codepoint = 10
             } else if (c < " " and c != "\t" and c != "\n") or (c >= "\u{007F}" and c <= "\u{009F}") {
                 return Err(rust_unsupported(token.span, "unsupported control character in output string"))
             }
         }
-        if codepoint >= 0 {
-            if (codepoint < 32 and codepoint != 9 and codepoint != 10 and codepoint != 13) or (codepoint >= 127 and codepoint <= 159) {
+        if codepoint != -1 {
+            if (codepoint >= 0 and codepoint < 32 and codepoint != 9 and codepoint != 10 and codepoint != 13) or (codepoint >= 127 and codepoint <= 159) {
                 return Err(rust_unsupported(token.span, "unsupported control character in output string"))
             }
             count += 1
+            output.push(if codepoint == -2 { c } else { avocet_scalar(codepoint) })
             if pending_brace == 0 {
                 if codepoint == 123 or codepoint == 125 {
                     pending_brace = codepoint
@@ -548,7 +586,8 @@ fn print_format(token: RustToken) -> Result<RustPrintFormat, RustDiagnostic> {
     if pending_brace != 0 {
         return Err(rust_syntax(token.span, "unmatched brace in println format string"))
     }
-    return Ok(RustPrintFormat { placeholder_count: placeholders, character_count: count })
+    output.push("\"")
+    return Ok(RustPrintFormat { placeholder_count: placeholders, character_count: count, avocet_literal: output.join("") })
 }
 
 fn rust_binary_precedence(operator: str) -> i64 {
@@ -1190,4 +1229,923 @@ test "Rust diagnostics locate unsupported syntax and output strings" {
     assert_rust_error("fn f(x: u32) {{}}", RustErrorCode.Unsupported, "u32", 1, 9)
     assert_rust_error("fn main() {{ let x = 1.0; }}", RustErrorCode.Unsupported, "1.0", 1, 21)
     assert_rust_error("fn main() {{ let x = if true {{ 1 }} else {{ 2 }}; }}", RustErrorCode.Unsupported, "if", 1, 21)
+}
+
+// Negative handles are concrete types. Nonnegative handles are inferred integer types.
+const TYPE_I32: i64 = -1
+const TYPE_I64: i64 = -2
+const TYPE_BOOL: i64 = -3
+const TYPE_UNIT: i64 = -4
+
+fn annotated_type(annotation: TypeAnnotation) -> i64 {
+    return match annotation.kind {
+        RustType.I32 => TYPE_I32
+        RustType.I64 => TYPE_I64
+        RustType.Bool => TYPE_BOOL
+    }
+}
+
+fn value_type_name(value_type: i64) -> str {
+    if value_type == TYPE_I32 {
+        return "i32"
+    }
+    if value_type == TYPE_I64 {
+        return "i64"
+    }
+    if value_type == TYPE_BOOL {
+        return "bool"
+    }
+    if value_type == TYPE_UNIT {
+        return "()"
+    }
+    return "integer"
+}
+
+fn type_error(span: SourceSpan, message: str) -> RustDiagnostic {
+    return RustDiagnostic { code: RustErrorCode.Type, span: span, message: message }
+}
+
+fn rust_name(token: RustToken) -> str {
+    let spelling = if token.text.starts_with("r#") { token.text.slice(2, token.text.len) } else { token.text }
+    return unicode.canonical_identifier(spelling)
+}
+
+fn target_name(prefix: str, index: i64, name: str) -> str {
+    // Separate function, binding, and compiler-generated names, including target keywords.
+    for c in name.chars() {
+        if c.len != 1 {
+            return "{prefix}_{index}"
+        }
+    }
+    return "{prefix}_{index}_{name}"
+}
+
+struct FunctionSignature {
+    source_name: str
+    target_name: str
+    parameter_types: [i64]
+    return_type: i64
+}
+
+struct Binding {
+    source_name: str
+    target_name: str
+    value_type: i64
+    mutable: bool
+}
+
+struct TypedExpression {
+    kind: TypedExpressionKind
+    value_type: i64
+    span: SourceSpan
+}
+
+enum TypedExpressionKind {
+    Integer(i64)
+    Boolean(bool)
+    Name(str)
+    Call(str, [TypedExpression])
+    Unary(str, TypedExpression)
+    Binary(TypedExpression, str, TypedExpression)
+    PrintLiteral(str)
+}
+
+struct Flow {
+    falls_through: bool
+    exits_iteration: bool
+}
+
+struct TypedStatement {
+    kind: TypedStatementKind
+    flow: Flow
+}
+
+enum TypedStatementKind {
+    Empty
+    Let(Binding, TypedExpression)
+    Assign(Binding, str, TypedExpression)
+    Expression(TypedExpression)
+    Return(TypedExpression?)
+    If(TypedExpression, TypedBlock, TypedStatement?)
+    While(TypedExpression, TypedBlock)
+    Block(TypedBlock)
+    Break
+    Continue
+}
+
+struct TypedBlock {
+    statements: [TypedStatement]
+    flow: Flow
+}
+
+struct TypedFunction {
+    signature: FunctionSignature
+    public: bool
+    parameters: [Binding]
+    body: TypedBlock
+}
+
+struct IntegerLiteral {
+    token: RustToken
+    negative: bool
+    value_type: i64
+}
+
+struct RustAnalysis {
+    signatures: [FunctionSignature]
+    bindings: [Binding]
+    next_binding: i64
+    parents: [i64]
+    literals: [IntegerLiteral]
+    return_type: i64
+    loop_depth: i64
+}
+
+fn resolved_type(parents: [i64], value_type: i64) -> i64 {
+    let mut root = value_type
+    while root >= 0 and parents[root] != root {
+        root = parents[root]
+    }
+    return root
+}
+
+fn concrete_type(parents: [i64], value_type: i64) -> i64 {
+    let root = resolved_type(parents, value_type)
+    if root >= 0 {
+        return TYPE_I32
+    }
+    return root
+}
+
+fn plain_flow() -> Flow {
+    return Flow { falls_through: true, exits_iteration: false }
+}
+
+fn integer_literal(expression: RustExpression) -> RustToken? {
+    return match expression.kind {
+        RustExpressionKind.Integer(token) => Some(token)
+        RustExpressionKind.Group(inner) => integer_literal(inner)
+        _ => none
+    }
+}
+
+impl RustAnalysis {
+    fn integer_variable(mut self) -> i64 {
+        let id = self.parents.len
+        self.parents.push(id)
+        return id
+    }
+
+    fn unify(mut self, expected: i64, actual: i64, span: SourceSpan) -> Result<i64, RustDiagnostic> {
+        let left = resolved_type(self.parents, expected)
+        let right = resolved_type(self.parents, actual)
+        if left == right {
+            return Ok(left)
+        }
+        if left >= 0 and (right >= 0 or right == TYPE_I32 or right == TYPE_I64) {
+            if right >= 0 and left < right {
+                self.parents[right] = left
+                return Ok(left)
+            }
+            self.parents[left] = right
+            return Ok(right)
+        }
+        if right >= 0 and (left == TYPE_I32 or left == TYPE_I64) {
+            self.parents[right] = left
+            return Ok(left)
+        }
+        return Err(type_error(span, "expected {value_type_name(left)}, found {value_type_name(right)}"))
+    }
+
+    fn require_integer(self, value: TypedExpression) -> Result<i64, RustDiagnostic> {
+        if value.value_type == TYPE_BOOL or value.value_type == TYPE_UNIT {
+            return Err(type_error(value.span, "expected an integer, found {value_type_name(value.value_type)}"))
+        }
+        return Ok(value.value_type)
+    }
+
+    fn collect_signatures(mut self, program: RustProgram, eof: SourceSpan) -> Result<bool, RustDiagnostic> {
+        let mut has_main = false
+        for function in program.functions {
+            let name = rust_name(function.name)
+            for signature in self.signatures {
+                if signature.source_name == name {
+                    return Err(type_error(function.name.span, "duplicate function '{name}'"))
+                }
+            }
+            let mut parameter_types: [i64] = []
+            for parameter in function.parameters {
+                parameter_types.push(annotated_type(parameter.annotation))
+            }
+            let return_type = match function.return_type {
+                Some(annotation) => annotated_type(annotation)
+                none => TYPE_UNIT
+            }
+            let mut target = target_name("rust_fn", self.signatures.len, name)
+            if name == "main" {
+                if parameter_types.len != 0 or return_type != TYPE_UNIT {
+                    return Err(type_error(function.name.span, "main must have no parameters or return value"))
+                }
+                has_main = true
+                target = "main"
+            }
+            self.signatures.push(FunctionSignature {
+                source_name: name, target_name: target, parameter_types: parameter_types, return_type: return_type
+            })
+        }
+        if not has_main {
+            return Err(type_error(eof, "missing fn main()"))
+        }
+        return Ok(true)
+    }
+
+    fn lookup_binding(self, name: str) -> Binding? {
+        let mut index = self.bindings.len
+        while index > 0 {
+            index -= 1
+            let binding = self.bindings[index]
+            if binding.source_name == name {
+                return Some(binding)
+            }
+        }
+        return none
+    }
+
+    fn use_binding(self, token: RustToken) -> Result<Binding, RustDiagnostic> {
+        let name = rust_name(token)
+        return match self.lookup_binding(name) {
+            Some(binding) => Ok(binding)
+            none => Err(type_error(token.span, "unknown variable '{name}'"))
+        }
+    }
+
+    fn bind(mut self, token: RustToken, value_type: i64, mutable: bool) -> Binding {
+        let name = rust_name(token)
+        let target = target_name("rust_var", self.next_binding, name)
+        self.next_binding += 1
+        let binding = Binding { source_name: name, target_name: target, value_type: value_type, mutable: mutable }
+        self.bindings.push(binding)
+        return binding
+    }
+
+    fn analyze_function(mut self, function: RustFunction, signature: FunctionSignature) -> Result<TypedFunction, RustDiagnostic> {
+        self.return_type = signature.return_type
+        self.bindings = []
+        self.next_binding = 0
+        let mut parameters: [Binding] = []
+        for parameter in function.parameters {
+            let name = rust_name(parameter.name)
+            match self.lookup_binding(name) {
+                Some(_) => { return Err(type_error(parameter.name.span, "duplicate parameter '{name}'")) }
+                none => {}
+            }
+            parameters.push(self.bind(parameter.name, annotated_type(parameter.annotation), parameter.mutable))
+        }
+        let body = self.analyze_block(function.body, true)?
+        return Ok(TypedFunction { signature: signature, public: function.public, parameters: parameters, body: body })
+    }
+
+    fn analyze_block(mut self, block: RustBlock, function_body: bool) -> Result<TypedBlock, RustDiagnostic> {
+        let scope_start = self.bindings.len
+        let mut statements: [TypedStatement] = []
+        let mut falls = true
+        let mut exits = false
+        for statement in block.statements {
+            let typed = self.analyze_statement(statement)?
+            if falls {
+                exits = exits or typed.flow.exits_iteration
+                falls = typed.flow.falls_through
+                statements.push(typed)
+            }
+        }
+
+        match block.tail {
+            Some(expression) => {
+                let value = self.analyze_expression(expression)?
+                if function_body {
+                    let _type = self.unify(self.return_type, value.value_type, value.span)?
+                    if falls {
+                        statements.push(TypedStatement { kind: TypedStatementKind.Return(Some(value)), flow: Flow { falls_through: false, exits_iteration: false } })
+                        falls = false
+                    }
+                } else {
+                    if value.value_type != TYPE_UNIT {
+                        return Err(rust_unsupported(value.span, "value-producing control-flow blocks are unsupported"))
+                    }
+                    if falls {
+                        statements.push(TypedStatement { kind: TypedStatementKind.Expression(value), flow: plain_flow() })
+                    }
+                }
+            }
+            none => {
+                if function_body and falls and self.return_type != TYPE_UNIT {
+                    let closing = SourceSpan { start: block.span.end - 1, end: block.span.end }
+                    return Err(type_error(closing, "missing return value of type {value_type_name(self.return_type)}"))
+                }
+            }
+        }
+        self.bindings = self.bindings.slice(0, scope_start)
+        return Ok(TypedBlock { statements: statements, flow: Flow { falls_through: falls, exits_iteration: exits } })
+    }
+
+    fn analyze_statement(mut self, statement: RustStatement) -> Result<TypedStatement, RustDiagnostic> {
+        let mut flow = plain_flow()
+        let kind = match statement.kind {
+            RustStatementKind.Empty => TypedStatementKind.Empty
+            RustStatementKind.Let(token, mutable, annotation, initializer) => {
+                let value = self.analyze_expression(initializer)?
+                if value.value_type == TYPE_UNIT {
+                    return Err(rust_unsupported(value.span, "unit-valued bindings are unsupported"))
+                }
+                let value_type = match annotation {
+                    Some(explicit) => self.unify(annotated_type(explicit), value.value_type, value.span)?
+                    none => value.value_type
+                }
+                let binding = self.bind(token, value_type, mutable)
+                TypedStatementKind.Let(binding, value)
+            }
+            RustStatementKind.Assign(token, operator, expression) => {
+                let binding = self.use_binding(token)?
+                if not binding.mutable {
+                    return Err(type_error(token.span, "cannot assign to immutable variable '{binding.source_name}'"))
+                }
+                let value = self.analyze_expression(expression)?
+                let _type = self.unify(binding.value_type, value.value_type, value.span)?
+                if operator.text != "=" {
+                    let _integer = self.require_integer(value)?
+                }
+                TypedStatementKind.Assign(binding, operator.text, value)
+            }
+            RustStatementKind.Expression(expression) => TypedStatementKind.Expression(self.analyze_expression(expression)?)
+            RustStatementKind.Return(expression) => {
+                flow.falls_through = false
+                let mut value: TypedExpression? = none
+                match expression {
+                    Some(item) => {
+                        let result = self.analyze_expression(item)?
+                        let _type = self.unify(self.return_type, result.value_type, result.span)?
+                        value = Some(result)
+                    }
+                    none => {
+                        let _type = self.unify(self.return_type, TYPE_UNIT, statement.span)?
+                    }
+                }
+                TypedStatementKind.Return(value)
+            }
+            RustStatementKind.If(condition, yes, no) => {
+                let predicate = self.analyze_expression(condition)?
+                let _bool = self.unify(TYPE_BOOL, predicate.value_type, predicate.span)?
+                let first = self.analyze_block(yes, false)?
+                let mut second: TypedStatement? = none
+                flow.exits_iteration = first.flow.exits_iteration
+                match no {
+                    Some(branch) => {
+                        let alternative = self.analyze_statement(branch)?
+                        flow.falls_through = first.flow.falls_through or alternative.flow.falls_through
+                        flow.exits_iteration = flow.exits_iteration or alternative.flow.exits_iteration
+                        second = Some(alternative)
+                    }
+                    none => {}
+                }
+                TypedStatementKind.If(predicate, first, second)
+            }
+            RustStatementKind.While(condition, block) => {
+                let predicate = self.analyze_expression(condition)?
+                let _bool = self.unify(TYPE_BOOL, predicate.value_type, predicate.span)?
+                self.loop_depth += 1
+                let body = self.analyze_block(block, false)?
+                self.loop_depth -= 1
+                TypedStatementKind.While(predicate, body)
+            }
+            RustStatementKind.Block(block) => {
+                let nested = self.analyze_block(block, false)?
+                flow = nested.flow
+                TypedStatementKind.Block(nested)
+            }
+            RustStatementKind.Break => {
+                if self.loop_depth == 0 {
+                    return Err(type_error(statement.span, "break outside a while loop"))
+                }
+                flow = Flow { falls_through: false, exits_iteration: true }
+                TypedStatementKind.Break
+            }
+            RustStatementKind.Continue => {
+                if self.loop_depth == 0 {
+                    return Err(type_error(statement.span, "continue outside a while loop"))
+                }
+                flow = Flow { falls_through: false, exits_iteration: true }
+                TypedStatementKind.Continue
+            }
+        }
+        return Ok(TypedStatement { kind: kind, flow: flow })
+    }
+
+    fn analyze_integer(mut self, token: RustToken, negative: bool, span: SourceSpan) -> TypedExpression {
+        let value_type = if token.text.ends_with("i32") {
+            TYPE_I32
+        } else if token.text.ends_with("i64") {
+            TYPE_I64
+        } else {
+            self.integer_variable()
+        }
+        let index = self.literals.len
+        self.literals.push(IntegerLiteral { token: token, negative: negative, value_type: value_type })
+        return TypedExpression { kind: TypedExpressionKind.Integer(index), value_type: value_type, span: span }
+    }
+
+    fn analyze_call(mut self, token: RustToken, arguments: [RustExpression], span: SourceSpan) -> Result<TypedExpression, RustDiagnostic> {
+        let name = rust_name(token)
+        match self.lookup_binding(name) {
+            Some(_) => { return Err(type_error(token.span, "variable '{name}' is not callable")) }
+            none => {}
+        }
+        for signature in self.signatures {
+            if signature.source_name == name {
+                if signature.parameter_types.len != arguments.len {
+                    return Err(type_error(span, "wrong number of arguments for '{name}'"))
+                }
+                let mut values: [TypedExpression] = []
+                for argument in arguments {
+                    let value = self.analyze_expression(argument)?
+                    let _type = self.unify(signature.parameter_types[values.len], value.value_type, value.span)?
+                    values.push(value)
+                }
+                return Ok(TypedExpression {
+                    kind: TypedExpressionKind.Call(signature.target_name, values), value_type: signature.return_type, span: span
+                })
+            }
+        }
+        return Err(type_error(token.span, "unknown function '{name}'"))
+    }
+
+    fn analyze_expression(mut self, expression: RustExpression) -> Result<TypedExpression, RustDiagnostic> {
+        let span = expression.span
+        match expression.kind {
+            RustExpressionKind.Integer(token) => { return Ok(self.analyze_integer(token, false, span)) }
+            RustExpressionKind.Boolean(value) => {
+                return Ok(TypedExpression { kind: TypedExpressionKind.Boolean(value), value_type: TYPE_BOOL, span: span })
+            }
+            RustExpressionKind.Name(token) => {
+                let binding = self.use_binding(token)?
+                return Ok(TypedExpression { kind: TypedExpressionKind.Name(binding.target_name), value_type: binding.value_type, span: span })
+            }
+            RustExpressionKind.Call(token, arguments) => { return self.analyze_call(token, arguments, span) }
+            RustExpressionKind.Group(inner) => { return self.analyze_expression(inner) }
+            RustExpressionKind.Unary(operator, right) => {
+                if operator.text == "-" {
+                    match integer_literal(right) {
+                        Some(token) => { return Ok(self.analyze_integer(token, true, span)) }
+                        none => {}
+                    }
+                }
+                let value = self.analyze_expression(right)?
+                if operator.text == "-" or value.value_type != TYPE_BOOL {
+                    let _integer = self.require_integer(value)?
+                }
+                return Ok(TypedExpression { kind: TypedExpressionKind.Unary(operator.text, value), value_type: value.value_type, span: span })
+            }
+            RustExpressionKind.Binary(left, operator, right) => {
+                let lhs = self.analyze_expression(left)?
+                let rhs = self.analyze_expression(right)?
+                let op = operator.text
+                let precedence = rust_binary_precedence(op)
+                let mut value_type = TYPE_BOOL
+                if precedence <= 2 {
+                    let _left = self.unify(TYPE_BOOL, lhs.value_type, lhs.span)?
+                    let _right = self.unify(TYPE_BOOL, rhs.value_type, rhs.span)?
+                } else {
+                    let same_type = self.unify(lhs.value_type, rhs.value_type, rhs.span)?
+                    if precedence > 3 {
+                        let _integer = self.require_integer(lhs)?
+                        value_type = same_type
+                    } else if same_type == TYPE_UNIT {
+                        return Err(rust_unsupported(operator.span, "comparison of unit values is unsupported"))
+                    }
+                }
+                return Ok(TypedExpression { kind: TypedExpressionKind.Binary(lhs, op, rhs), value_type: value_type, span: span })
+            }
+            RustExpressionKind.PrintLiteral(token) => {
+                let format = print_format(token)?
+                return Ok(TypedExpression { kind: TypedExpressionKind.PrintLiteral(format.avocet_literal), value_type: TYPE_UNIT, span: span })
+            }
+            RustExpressionKind.PrintValue(_, argument) => {
+                let value = self.analyze_expression(argument)?
+                if value.value_type == TYPE_UNIT {
+                    return Err(type_error(value.span, "println requires an integer or boolean value"))
+                }
+                return Ok(TypedExpression { kind: TypedExpressionKind.Call("print", [value]), value_type: TYPE_UNIT, span: span })
+            }
+        }
+    }
+}
+
+fn render_integer(literal: IntegerLiteral, parents: [i64]) -> Result<str, RustDiagnostic> {
+    let value_type = concrete_type(parents, literal.value_type)
+    let name = value_type_name(value_type)
+    let text = literal.token.text
+    let end = if text.ends_with("i32") or text.ends_with("i64") { text.len - 3 } else { text.len }
+    let mut start = 0
+    let mut radix = 10
+    if text.starts_with("0b") {
+        radix = 2
+        start = 2
+    } else if text.starts_with("0o") {
+        radix = 8
+        start = 2
+    } else if text.starts_with("0x") {
+        radix = 16
+        start = 2
+    }
+
+    // Accumulate on the negative side to represent i64::MIN without an unsigned type.
+    let max = if value_type == TYPE_I32 { 2147483647 } else { 9223372036854775807 }
+    let limit = if literal.negative { -max - 1 } else { -max }
+    let mut value = 0
+    for c in text.slice(start, end).chars() {
+        if c != "_" {
+            let digit = hex_digit(c)
+            if value < (limit + digit) / radix {
+                return Err(type_error(literal.token.span, "integer literal out of range for {name}"))
+            }
+            value = value * radix - digit
+        }
+    }
+    if value < -max {
+        // Avoid writing a minimum-width literal rejected by Avocet beta.3.
+        return Ok("(-{name}({max}) - {name}(1))")
+    }
+    if literal.negative {
+        return Ok("{name}({value})")
+    }
+    return Ok("{name}({-value})")
+}
+
+struct AvocetGenerator {
+    parents: [i64]
+    integers: [str]
+    lines: [str]
+    next_loop: i64
+}
+
+impl AvocetGenerator {
+    fn line(mut self, indent: i64, text: str) {
+        let spaces = "    ".repeat(indent)
+        self.lines.push("{spaces}{text}")
+    }
+
+    fn value_type(self, handle: i64) -> str {
+        return value_type_name(concrete_type(self.parents, handle))
+    }
+
+    fn function(mut self, function: TypedFunction) {
+        let signature = function.signature
+        let mut parameters: [str] = []
+        for binding in function.parameters {
+            let name = binding.target_name
+            let annotation = self.value_type(binding.value_type)
+            if binding.mutable {
+                parameters.push("rust_arg_{name}: {annotation}")
+            } else {
+                parameters.push("{name}: {annotation}")
+            }
+        }
+        let arguments = parameters.join(", ")
+        let visibility = if function.public or signature.source_name == "main" { "pub " } else { "" }
+        let returns = if signature.return_type == TYPE_UNIT { "" } else { " -> {self.value_type(signature.return_type)}" }
+        self.line(0, "{visibility}fn {signature.target_name}({arguments}){returns} {{")
+        for binding in function.parameters {
+            if binding.mutable {
+                let name = binding.target_name
+                self.line(1, "let mut {name}: {self.value_type(binding.value_type)} = rust_arg_{name}")
+            }
+        }
+        self.block(function.body, 1, "")
+        self.line(0, "}}")
+    }
+
+    fn block(mut self, block: TypedBlock, indent: i64, loop_state: str) {
+        let mut depth = indent
+        let mut index = 0
+        for statement in block.statements {
+            self.statement(statement, depth, loop_state)
+            index += 1
+            if statement.flow.exits_iteration and statement.flow.falls_through and index < block.statements.len {
+                // Once a branch can leave an iteration, the whole remaining scope is conditional.
+                self.line(depth, "if {loop_state} == 0 {{")
+                depth += 1
+            }
+        }
+        while depth > indent {
+            depth -= 1
+            self.line(depth, "}}")
+        }
+    }
+
+    fn statement(mut self, item: TypedStatement, indent: i64, loop_state: str) {
+        match item.kind {
+            TypedStatementKind.Empty => {}
+            TypedStatementKind.Let(binding, value) => {
+                let mutability = if binding.mutable { "mut " } else { "" }
+                let annotation = self.value_type(binding.value_type)
+                let initializer = self.expression(value)
+                self.line(indent, "let {mutability}{binding.target_name}: {annotation} = {initializer}")
+            }
+            TypedStatementKind.Assign(binding, operator, value) => {
+                let name = binding.target_name
+                let right = self.expression(value)
+                if operator == "=" {
+                    self.line(indent, "{name} = {right}")
+                } else {
+                    let operation = operator.slice(0, 1)
+                    self.line(indent, "{name} = ({name} {operation} {right})")
+                }
+            }
+            TypedStatementKind.Expression(value) => {
+                let expression = self.expression(value)
+                if value.value_type == TYPE_UNIT {
+                    self.line(indent, expression)
+                } else {
+                    let annotation = self.value_type(value.value_type)
+                    self.line(indent, "let rust_discard_{self.lines.len}: {annotation} = {expression}")
+                }
+            }
+            TypedStatementKind.Return(value) => {
+                match value {
+                    Some(result) => {
+                        let expression = self.expression(result)
+                        if result.value_type == TYPE_UNIT {
+                            self.line(indent, expression)
+                            self.line(indent, "return")
+                        } else {
+                            self.line(indent, "return {expression}")
+                        }
+                    }
+                    none => { self.line(indent, "return") }
+                }
+            }
+            TypedStatementKind.If(condition, yes, no) => {
+                self.line(indent, "if {self.expression(condition)} {{")
+                self.block(yes, indent + 1, loop_state)
+                match no {
+                    Some(alternative) => {
+                        self.line(indent, "}} else {{")
+                        match alternative.kind {
+                            TypedStatementKind.Block(body) => { self.block(body, indent + 1, loop_state) }
+                            _ => { self.statement(alternative, indent + 1, loop_state) }
+                        }
+                    }
+                    none => {}
+                }
+                self.line(indent, "}}")
+            }
+            TypedStatementKind.While(condition, body) => {
+                let predicate = self.expression(condition)
+                if body.flow.exits_iteration {
+                    let state = "rust_loop_{self.next_loop}"
+                    self.next_loop += 1
+                    // 0 = running, 1 = continue, 2 = break. Test break before the Rust condition.
+                    self.line(indent, "let mut {state}: i32 = 0")
+                    self.line(indent, "while ({state} != 2) and {predicate} {{")
+                    self.line(indent + 1, "{state} = 0")
+                    self.block(body, indent + 1, state)
+                } else {
+                    self.line(indent, "while {predicate} {{")
+                    self.block(body, indent + 1, "")
+                }
+                self.line(indent, "}}")
+            }
+            TypedStatementKind.Block(body) => {
+                self.line(indent, "{{")
+                self.block(body, indent + 1, loop_state)
+                self.line(indent, "}}")
+            }
+            TypedStatementKind.Break => { self.line(indent, "{loop_state} = 2") }
+            TypedStatementKind.Continue => { self.line(indent, "{loop_state} = 1") }
+        }
+    }
+
+    fn expression(self, expression: TypedExpression) -> str {
+        return match expression.kind {
+            TypedExpressionKind.Integer(index) => self.integers[index]
+            TypedExpressionKind.Boolean(value) => if value { "true" } else { "false" }
+            TypedExpressionKind.Name(name) => name
+            TypedExpressionKind.Call(name, arguments) => {
+                let mut rendered: [str] = []
+                for argument in arguments {
+                    rendered.push(self.expression(argument))
+                }
+                let items = rendered.join(", ")
+                return "{name}({items})"
+            }
+            TypedExpressionKind.Unary(operator, value) => {
+                let operand = self.expression(value)
+                if operator == "-" {
+                    return "(-{operand})"
+                }
+                if value.value_type == TYPE_BOOL {
+                    return "(not {operand})"
+                }
+                // Rust integer complement is exactly -1 - x at either signed width.
+                return "({self.value_type(value.value_type)}(-1) - {operand})"
+            }
+            TypedExpressionKind.Binary(left, operator, right) => {
+                let lhs = self.expression(left)
+                let rhs = self.expression(right)
+                if left.value_type == TYPE_BOOL and ["<", "<=", ">", ">="].contains(operator) {
+                    return "((if {lhs} {{ i32(1) }} else {{ i32(0) }}) {operator} (if {rhs} {{ i32(1) }} else {{ i32(0) }}))"
+                }
+                let op = match operator {
+                    "&&" => "and"
+                    "||" => "or"
+                    _ => operator
+                }
+                return "({lhs} {op} {rhs})"
+            }
+            TypedExpressionKind.PrintLiteral(literal) => "print({literal})"
+        }
+    }
+}
+
+pub fn convert_rust(source: str) -> Result<str, RustDiagnostic> {
+    let program = parse_rust(source)?
+    let mut analysis = RustAnalysis {
+        signatures: [], bindings: [], next_binding: 0, parents: [], literals: [], return_type: TYPE_UNIT, loop_depth: 0
+    }
+    let eof = SourceSpan { start: source.len, end: source.len }
+    let _collected = analysis.collect_signatures(program, eof)?
+    let mut functions: [TypedFunction] = []
+    for function in program.functions {
+        let signature = analysis.signatures[functions.len]
+        functions.push(analysis.analyze_function(function, signature)?)
+    }
+    let mut integers: [str] = []
+    for literal in analysis.literals {
+        integers.push(render_integer(literal, analysis.parents)?)
+    }
+
+    let mut generator = AvocetGenerator { parents: analysis.parents, integers: integers, lines: [], next_loop: 0 }
+    for function in functions {
+        if generator.lines.len > 0 {
+            generator.line(0, "")
+        }
+        generator.function(function)
+    }
+    generator.line(0, "")
+    return Ok(generator.lines.join("\n"))
+}
+
+fn converted(source: str) -> str {
+    return match convert_rust(source) {
+        Ok(code) => code
+        Err(error) => {
+            print(error.message)
+            assert false
+            return ""
+        }
+    }
+}
+
+test "convert Rust with forward calls, a loop and inferred i64 locals" {
+    let source = [
+        "fn main() {{ println!(\"{{}}\", sum(100)); }}",
+        "fn sum(limit: i64) -> i64 {{",
+        "    let mut total = 0;",
+        "    let mut number = 1;",
+        "    while number <= limit {{ total += number; number += 1; }}",
+        "    total",
+        "}}"
+    ].join("\n")
+    let code = converted(source)
+    assert code == converted(source)
+    let expected = [
+        "pub fn main() {{",
+        "    print(rust_fn_1_sum(i64(100)))",
+        "}}",
+        "",
+        "fn rust_fn_1_sum(rust_var_0_limit: i64) -> i64 {{",
+        "    let mut rust_var_1_total: i64 = i64(0)",
+        "    let mut rust_var_2_number: i64 = i64(1)",
+        "    while (rust_var_2_number <= rust_var_0_limit) {{",
+        "        rust_var_1_total = (rust_var_1_total + rust_var_2_number)",
+        "        rust_var_2_number = (rust_var_2_number + i64(1))",
+        "    }}",
+        "    return rust_var_1_total",
+        "}}",
+        ""
+    ].join("\n")
+    assert code == expected
+}
+
+test "convert Rust with bindings, mutable parameter copies and nested loop exits" {
+    let source = [
+        "fn shift(mut n: i32) -> i32 {{ n %= 3; return n; }}",
+        "fn main() {{",
+        "    let mut n = 1;",
+        "    let mut sum = 0;",
+        "    while n < 5 {{",
+        "        n += 1;",
+        "        let mut inner = 0;",
+        "        while inner < 3 {{",
+        "            inner += 1;",
+        "            if inner == 1 {{ continue; }}",
+        "            if n == 3 {{ break; }}",
+        "            let n = shift(n);",
+        "            sum += n;",
+        "        }}",
+        "        if n > 3 {{ break; }}",
+        "        {{ let n = 9; sum += n; }}",
+        "    }}",
+        "    println!(\"{{}}\", sum);",
+        "}}"
+    ].join("\n")
+    let code = converted(source)
+    assert code.contains("let mut rust_var_0_n: i32 = rust_arg_rust_var_0_n")
+    assert code.contains("rust_var_0_n = (rust_var_0_n % i32(3))")
+    assert code.contains("if rust_loop_1 == 0")
+    assert code.contains("rust_loop_1 = 1")
+    assert code.contains("rust_loop_1 = 2")
+    assert code.contains("rust_loop_0 = 2")
+    assert code.contains("let rust_var_3_n: i32 = rust_fn_0_shift(rust_var_0_n)")
+}
+
+test "convert integer bounds, reserved names, booleans and escaped output" {
+    let source = [
+        "fn and() -> bool {{ true }}",
+        "fn main() {{",
+        "    let print = 0x7fff_ffffi32;",
+        "    let lo = -(2_147_483_648);",
+        "    let big = 0x7fff_ffff_ffff_ffff_i64;",
+        "    let neg = -9_223_372_036_854_775_808i64;",
+        "    println!(\"{{}}\", print + lo);",
+        "    println!(\"{{}}\", big + neg);",
+        "    println!(\"{{}}\", !false && and() || false);",
+        "    println!(\"한글 {{{{ok}}}}\\t\\\"\\n끝\\\\\\u{{1f600}}\\x41\");",
+        "    println!(r#\"raw \"quote\" {{{{ok}}}} \\n\"#);",
+        "}}"
+    ].join("\n")
+    let code = converted(source)
+    assert code.contains("i32(2147483647)")
+    assert code.contains("(-i32(2147483647) - i32(1))")
+    assert code.contains("i64(9223372036854775807)")
+    assert code.contains("(-i64(9223372036854775807) - i64(1))")
+    assert code.contains("(((not false) and rust_fn_0_and()) or false)")
+    assert code.contains("print(\"한글 {{{{ok}}}}\\t\\\"\\n끝\\\\\\u{{1f600}}\\u{{41}}\")")
+    assert code.contains("print(\"raw \\\"quote\\\" {{{{ok}}}} \\\\n\")")
+}
+
+fn assert_type_error(source: str, fragment: str, message: str) {
+    match convert_rust(source) {
+        Ok(_) => { assert false }
+        Err(error) => {
+            match error.code {
+                RustErrorCode.Type => {}
+                _ => { assert false }
+            }
+            assert source.slice(error.span.start, error.span.end) == fragment
+            assert error.message.contains(message)
+        }
+    }
+}
+
+test "report Rust type, scope, mutability and control-flow diagnostics" {
+    assert_type_error("fn main() {{ let x: bool = 1; }}", "1", "expected bool")
+    assert_type_error("fn main() {{ let n = 0; n = 1; }}", "n", "immutable")
+    assert_type_error("fn main() {{ {{ let n = 1; }} println!(\"{{}}\", n); }}", "n", "unknown variable")
+    assert_type_error("fn bar(a: i64) {{}} fn main() {{ bar(true); }}", "true", "expected i64")
+    assert_type_error("fn bar(a: i64) {{}} fn main() {{ bar(); }}", "bar()", "wrong number")
+    assert_type_error("fn bar() {{}} fn main() {{ let bar = 1; bar(); }}", "bar", "not callable")
+    assert_type_error("fn main() {{ break; }}", "break;", "outside")
+    assert_type_error("fn f() -> i32 {{ if true {{ return 1; }} }} fn main() {{}}", "}}", "missing return")
+    assert_type_error("fn main(n: i32) {{}}", "main", "no parameters")
+    assert_type_error("fn helper() {{}}", "", "missing fn main")
+    assert_type_error("fn main() {{ fn_missing(); }}", "fn_missing", "unknown function")
+    assert_type_error("fn main() {{ let invalid = 2147483648; }}", "2147483648", "out of range for i32")
+    assert_type_error("fn main() {{ let invalid = -9223372036854775809i64; }}", "9223372036854775809i64", "out of range for i64")
+    assert_type_error("fn main() {{ return; let invalid: i64 = 9223372036854775808; }}", "9223372036854775808", "out of range for i64")
+    match convert_rust("fn main() {{ if true {{ 1 }} else {{ 2 }}; }}") {
+        Ok(_) => { assert false }
+        Err(error) => {
+            match error.code {
+                RustErrorCode.Unsupported => { assert error.message.contains("value-producing") }
+                _ => { assert false }
+            }
+        }
+    }
+}
+
+test "resolve raw and canonically equivalent Rust identifiers in the same scope" {
+    let source = [
+        "fn r#and(a: i32) -> i32 {{ a }} fn main() {{",
+        "let 한 = 1;",
+        "let 한 = 2;",
+        "let é = and(한);",
+        "let e\u{301} = é + 1;",
+        "let a\u{307}\u{323} = e\u{301} + 1;",
+        "println!(\"{{}}\", a\u{323}\u{307});",
+        "}}",
+    ].join("\n")
+    let code = converted(source)
+    assert code.contains("rust_fn_0_and(rust_var_1)")
+    assert code.contains("let rust_var_3: i32 = (rust_var_2 + i32(1))")
+    assert code.contains("print(rust_var_4)")
 }
