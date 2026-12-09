@@ -210,6 +210,171 @@ def run_tests(avocet, executable, work):
     assert not list(work.rglob("*.tmp"))
 
 
+def run_crate_tests(avocet, rustc, executable, work):
+    def write(relative, contents):
+        destination = work / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(contents, encoding="utf-8")
+        return destination
+
+    def cli(*args):
+        return subprocess.run([executable, *args], cwd=work, capture_output=True, timeout=20)
+
+    def compare(reference_binary, translated_package, expected):
+        reference = subprocess.run([reference_binary], cwd=work, capture_output=True, timeout=20)
+        translated = subprocess.run(
+            [avocet, "run", translated_package], cwd=work, capture_output=True, timeout=60,
+        )
+        assert reference.returncode == translated.returncode == 0, (reference, translated)
+        assert normalize_newlines(reference.stdout) == normalize_newlines(translated.stdout) == expected
+        assert reference.stderr == translated.stderr == b"", (reference, translated)
+
+    project = Path("한글 크레이트")
+    manifest = write(project / "Cargo.toml", """
+[package]
+name = "sample"
+version = "0.1.0"
+edition = "2021"
+[lib]
+name = "math"
+path = "core code/lib.rs"
+[[bin]]
+name = "report"
+path = "core code/main.rs"
+""")
+    library = write(project / "core code/lib.rs", """mod private;
+pub mod visible {
+    pub fn step(value: i32) -> i32 { value + 2 }
+    pub(crate) fn crate_only() -> i32 { 4 }
+}
+use crate::private as helpers;
+pub use helpers::{step as increase};
+pub fn direct(value: i32) -> i32 { visible::step(value) + self::visible::crate_only() }
+""")
+    write(project / "core code/private.rs", """mod deeper;
+pub fn step(value: i32) -> i32 { deeper::offset() + value }
+fn base() -> i32 { 1 }
+""")
+    write(project / "core code/private/deeper/mod.rs", """
+pub(crate) fn offset() -> i32 { super::base() }
+""")
+    binary = write(project / "core code/main.rs", """mod private;
+mod other {
+    pub fn step(value: i32) -> i32 { value + 2 }
+}
+use private as alias;
+fn main() {
+    use other::step;
+    println!("{}", alias::step(step(39)));
+}
+""")
+    require_result(cli(manifest, "-o", "ambiguous"), 2, "select a Cargo target")
+    assert not (work / "ambiguous").exists()
+    require_result(cli("--bin", "report", manifest, "-o", "translated report"), 0)
+    require_result(cli("--crate", binary, "-o", "translated again"), 0)
+    require_result(cli("--bin", "report", manifest, "-o", "reported again"), 0)
+    app = work / "translated report"
+    assert (app / "src/main.avo").read_bytes() == (work / "translated again/src/main.avo").read_bytes()
+    for relative in ("Avocet.toml", "src/main.avo"):
+        assert (app / relative).read_bytes() == (work / "reported again" / relative).read_bytes()
+    rust_app = work / f"reference-report{EXE}"
+    subprocess.run([rustc, "--edition=2021", binary, "-o", rust_app], check=True, timeout=60)
+    subprocess.run([avocet, "check", app], check=True, timeout=60)
+    compare(rust_app, app, b"42\n")
+
+    require_result(cli("--lib", manifest, "-o", "생성 라이브러리"), 0)
+    lib = work / "생성 라이브러리"
+    subprocess.run([avocet, "check", lib], check=True, timeout=60)
+    rust_lib = work / "libmath.rlib"
+    subprocess.run(
+        [rustc, "--edition=2021", "--crate-name", "math", "--crate-type", "rlib", library, "-o", rust_lib],
+        check=True, timeout=60,
+    )
+    rust_source = write(
+        "caller.rs", 'fn main() { println!("{}", math::direct(35) + math::increase(0) + math::visible::step(0)); }\n',
+    )
+    rust_caller = work / f"rust-caller{EXE}"
+    subprocess.run(
+        [rustc, "--edition=2021", rust_source, "--extern", f"math={rust_lib}", "-o", rust_caller],
+        check=True, timeout=60,
+    )
+    write("caller/Avocet.toml", """[package]
+name = "caller"
+version = "0.1.0"
+edition = "2026"
+[dependencies]
+math = { path = "../생성 라이브러리" }
+""")
+    caller_source = write("caller/src/main.avo", """
+use math
+pub fn main() {
+    print(math.direct(35) + math.increase(0) + math.visible__step(0))
+}
+""")
+    compare(rust_caller, work / "caller", b"44\n")
+    caller_source.write_text(
+        "use math\npub fn main() { print(math.visible__crate_only()) }\n", encoding="utf-8",
+    )
+    private = subprocess.run([avocet, "check", work / "caller"], capture_output=True, timeout=60)
+    assert private.returncode != 0 and b"visible__crate_only" in private.stderr + private.stdout, private
+
+    standalone = write("single.rs", "pub fn twice(n: i64) -> i64 { n + n }\n")
+    require_result(cli("--lib", standalone, "-o", "standalone"), 0)
+    require_result(cli(standalone, "-o", "no-main.avo"), 1, "missing fn main()")
+    subprocess.run([avocet, "check", work / "standalone"], check=True, timeout=60)
+    aliased_entry = write("entry.rs", 'mod app { pub fn run() { println!("entry"); } }\nuse app::run as main;\n')
+    require_result(cli("--crate", aliased_entry, "-o", "aliased-entry"), 0)
+    rust_entry = work / f"rust-entry{EXE}"
+    subprocess.run([rustc, "--edition=2021", aliased_entry, "-o", rust_entry], check=True, timeout=60)
+    compare(rust_entry, work / "aliased-entry", b"entry\n")
+
+    auto_manifest = write("defaults/Cargo.toml", '[package]\nname = "default_lib"\nedition = "2021"\n')
+    write("defaults/src/lib.rs", "pub fn value() -> i32 { 4 }\n")
+    require_result(cli(auto_manifest, "-o", "detected-package"), 0)
+    assert (work / "detected-package/src/lib.avo").exists()
+    write("defaults/src/bin/extra.rs", 'fn main() { println!("extra"); }\n')
+    require_result(cli("--bin", "extra", auto_manifest, "-o", "auto-bin"), 0)
+    assert (work / "auto-bin/src/main.avo").exists()
+
+    # Rejections must identify the source of a declaration or reference.
+    bad = write("bad/main.rs", "mod left;\nmod right;\nfn main() { left::read(); }\n")
+    left_source = write("bad/left.rs", "pub fn read() { super::right::hidden(); }\n")
+    rejected = work / "rejected"
+    require_result(cli("--crate", bad, "-o", rejected), 1, "missing module 'right'")
+    assert not rejected.exists()
+    write("bad/right.rs", "fn hidden() {}\n")
+    failed = cli("--crate", bad, "-o", rejected)
+    require_result(failed, 1, f"{left_source}:1:31: [E_TYPE]")
+    assert "is private" in failed.stderr.decode("utf-8")
+    assert not rejected.exists()
+    write("bad/right/mod.rs", "pub fn hidden() {}\n")
+    require_result(cli("--crate", bad, "-o", rejected), 1, "ambiguous module 'right'")
+    assert not rejected.exists()
+
+    imports = write("imports.rs", """mod inner {
+    pub(crate) use self::items::visible as internal;
+    pub use self::internal as wider;
+    mod items { pub fn visible() {} }
+}
+fn main() {}
+""")
+    require_result(cli("--crate", imports, "-o", rejected), 1, "broader visibility")
+    assert not rejected.exists()
+    cycle = write("cyclic.rs", "use first as second;\nuse second as first;\nfn main() {}\n")
+    require_result(cli("--crate", cycle, "-o", rejected), 1, "cyclic import")
+    assert not rejected.exists()
+    (work / "protected").mkdir()
+    require_result(cli("--crate", binary, "-o", "protected"), 1, "[E_OUTPUT_EXISTS]")
+    assert not list((work / "protected").iterdir())
+    if os.name != "nt":
+        (work / "dangling").symlink_to("missing-package", target_is_directory=True)
+        require_result(cli("--crate", binary, "-o", "dangling"), 1, "could not publish package")
+        assert (work / "dangling").readlink() == Path("missing-package")
+        assert not (work / "missing-package").exists()
+    assert not list(work.rglob("*.tmp*"))
+    print("PASS crate conversion and library API")
+
+
 if __name__ == "__main__":
     avocet = avocet_path()
     rustc = shutil.which(f"rustc{EXE}")
@@ -219,10 +384,16 @@ if __name__ == "__main__":
     with TemporaryDirectory(prefix="avotrans-cli-") as directory:
         work = Path(directory)
         executable = work / f"avotrans{EXE}"
-        subprocess.run([avocet, "build", "-o", executable], cwd=ROOT, check=True, timeout=60)
+        subprocess.run(
+            [sys.executable, ROOT / "tools/build.py", "--avocet", avocet, "-o", executable],
+            cwd=ROOT, check=True, timeout=60,
+        )
         run_tests(avocet, executable, work)
         print("PASS CLI integration")
         release = work / "release"
         release.mkdir()
         run_release_examples(avocet, rustc, executable, release)
         run_release_rejections(executable, release)
+        crates = work / "crates"
+        crates.mkdir()
+        run_crate_tests(avocet, rustc, executable, crates)

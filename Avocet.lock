@@ -7,14 +7,28 @@ lockfile_version = 1
 name = "avotrans"
 version = "0.1.0"
 source = "path:."
-checksum = "sha256:cd58381e5181aec14ba516b527c7ce833e55facd398e223d9d313e6be2f102b2"
-dependencies = ["avotrans_syntax"]
+checksum = "sha256:64566dc79d968bf935f1c23be7268c91c3cea1f8d10a85a7eb93627d5b29c314"
+dependencies = ["avotrans_cargo", "avotrans_platform", "avotrans_syntax"]
+
+[[package]]
+name = "avotrans_cargo"
+version = "0.1.0"
+source = "path:packages/cargo"
+checksum = "sha256:8e850041733e566a338f5e8a5db31931478ac23f98e09066e80c2b286d4c4c21"
+dependencies = []
+
+[[package]]
+name = "avotrans_platform"
+version = "0.1.0"
+source = "path:packages/platform"
+checksum = "sha256:7890759c75d295addc5400ea4e369ec6d18c0f9e3c4cc622161206df3aa34e72"
+dependencies = []
 
 [[package]]
 name = "avotrans_syntax"
 version = "0.1.0"
 source = "path:packages/syntax"
-checksum = "sha256:d8a7b32e97ea27d6a716dcfe4e92ac7ff5a23c433fc783a9202766e42d3a4bb0"
+checksum = "sha256:2580a5a2cc1dcc44d3dd1e383fc0aa620c061bbe7bc65aa5c3d853066b451ddf"
 dependencies = ["avotrans_unicode"]
 
 [[package]]

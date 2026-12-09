@@ -1,4 +1,6 @@
 use avotrans_unicode as unicode
+use std.fs
+use std.path
 
 // Rust source ranges are half-open UTF-8 byte offsets.
 pub struct SourceSpan {
@@ -409,21 +411,41 @@ pub struct RustParameter {
     pub annotation: TypeAnnotation
 }
 
+const VIS_PRIVATE: i64 = 0
+const VIS_CRATE: i64 = 1
+const VIS_PUBLIC: i64 = 2
+
 pub struct RustFunction {
     pub name: RustToken
     pub public: bool
+    pub visibility: i64
     pub parameters: [RustParameter]
     pub return_type: TypeAnnotation?
     pub body: RustBlock
     pub span: SourceSpan
 }
 
+pub struct RustImport {
+    pub route: [RustToken]
+    pub alias: RustToken
+    pub visibility: i64
+}
+
+pub struct RustModule {
+    pub name: RustToken
+    pub visibility: i64
+    pub inline: RustProgram?
+}
+
 pub struct RustProgram {
     pub functions: [RustFunction]
+    pub modules: [RustModule]
+    pub imports: [RustImport]
 }
 
 pub struct RustBlock {
     pub statements: [RustStatement]
+    pub imports: [RustImport]
     pub tail: RustExpression?
     pub span: SourceSpan
 }
@@ -457,6 +479,7 @@ pub enum RustExpressionKind {
     Boolean(bool)
     Name(RustToken)
     Call(RustToken, [RustExpression])
+    QualifiedCall([RustToken], [RustExpression])
     Group(RustExpression)
     Unary(RustToken, RustExpression)
     Binary(RustExpression, RustToken, RustExpression)
@@ -646,6 +669,7 @@ fn rust_assignment_name(target: RustExpression) -> Result<RustToken, RustDiagnos
 struct RustParser {
     tokens: [RustToken]
     index: i64
+    project: bool
 }
 
 impl RustParser {
@@ -722,12 +746,79 @@ impl RustParser {
         return Ok(TypeAnnotation { kind: kind, span: token.span })
     }
 
-    fn function(mut self) -> Result<RustFunction, RustDiagnostic> {
-        let start = self.current().span.start
-        let public = self.eat("pub")
-        if public and self.at("(") {
-            return Err(rust_unsupported(self.current().span, "restricted visibility is unsupported"))
+    fn visibility(mut self) -> Result<i64, RustDiagnostic> {
+        if not self.eat("pub") {
+            return Ok(VIS_PRIVATE)
         }
+        if self.at("(") {
+            let open = self.take()
+            if not self.project or not self.eat("crate") {
+                return Err(rust_unsupported(open.span, "only pub and pub(crate) visibility are supported here"))
+            }
+            let _close = self.expect(")")?
+            return Ok(VIS_CRATE)
+        }
+        return Ok(VIS_PUBLIC)
+    }
+
+    fn path_component(mut self) -> Result<RustToken, RustDiagnostic> {
+        if ["crate", "self", "super"].contains(self.current().text) {
+            return Ok(self.take())
+        }
+        return self.name()
+    }
+
+    fn use_tree(mut self, prefix: [RustToken], visibility: i64, imports: mut [RustImport]) -> Result<bool, RustDiagnostic> {
+        if self.eat("{{") {
+            let mut more = not self.at("}}")
+            while more {
+                let _branch = self.use_tree(prefix, visibility, imports)?
+                more = self.eat(",") and not self.at("}}")
+            }
+            let _close = self.expect("}}")?
+            return Ok(true)
+        }
+        if self.at("*") or self.at("::") {
+            return Err(rust_unsupported(self.current().span, "only explicit crate imports are supported"))
+        }
+        let component = self.path_component()?
+        if self.eat("::") {
+            return self.use_tree(prefix.concat([component]), visibility, imports)
+        }
+        let route = if component.text == "self" and prefix.len > 0 { prefix } else { prefix.concat([component]) }
+        let alias = if self.eat("as") { self.name()? } else { route[route.len - 1] }
+        imports.push(RustImport { route: route, alias: alias, visibility: visibility })
+        return Ok(true)
+    }
+
+    fn program(mut self, nested: bool) -> Result<RustProgram, RustDiagnostic> {
+        let mut functions: [RustFunction] = []
+        let mut modules: [RustModule] = []
+        let mut imports: [RustImport] = []
+        while not self.current().kind.is(RustTokenKind.End) and not (nested and self.at("}}")) {
+            let start = self.current().span.start
+            let visibility = self.visibility()?
+            if self.project and self.eat("mod") {
+                let name = self.name()?
+                let mut body: RustProgram? = none
+                if self.eat("{{") {
+                    body = Some(self.program(true)?)
+                    let _close = self.expect("}}")?
+                } else {
+                    let _semicolon = self.expect(";")?
+                }
+                modules.push(RustModule { name: name, visibility: visibility, inline: body })
+            } else if self.project and self.eat("use") {
+                let _parsed = self.use_tree([], visibility, imports)?
+                let _semicolon = self.expect(";")?
+            } else {
+                functions.push(self.function(start, visibility)?)
+            }
+        }
+        return Ok(RustProgram { functions: functions, modules: modules, imports: imports })
+    }
+
+    fn function(mut self, start: i64, visibility: i64) -> Result<RustFunction, RustDiagnostic> {
         if not self.at("fn") and not self.current().kind.is(RustTokenKind.End) and not self.at("}}") {
             return Err(rust_unsupported(self.current().span, "only free function declarations are supported"))
         }
@@ -757,7 +848,8 @@ impl RustParser {
         }
         let body = self.block()?
         return Ok(RustFunction {
-            name: name, public: public, parameters: parameters, return_type: return_type,
+            name: name, public: visibility == VIS_PUBLIC, visibility: visibility,
+            parameters: parameters, return_type: return_type,
             body: body, span: self.span_from(start)
         })
     }
@@ -765,26 +857,32 @@ impl RustParser {
     fn block(mut self) -> Result<RustBlock, RustDiagnostic> {
         let open = self.expect("{{")?
         let mut statements: [RustStatement] = []
+        let mut imports: [RustImport] = []
         let mut tail: RustExpression? = none
         while not self.at("}}") {
             let token = self.current()
             if token.kind.is(RustTokenKind.End) or token.text == ")" or token.text == "]" {
                 return Err(rust_syntax(token.span, "expected '}}' to close block"))
             }
-            let statement = self.statement()?
-            match statement.kind {
-                RustStatementKind.Expression(expression) => {
-                    if statement.semicolon {
-                        statements.push(statement)
-                    } else {
-                        tail = Some(expression)
+            if self.project and self.eat("use") {
+                let _imports = self.use_tree([], VIS_PRIVATE, imports)?
+                let _semicolon = self.expect(";")?
+            } else {
+                let statement = self.statement()?
+                match statement.kind {
+                    RustStatementKind.Expression(expression) => {
+                        if statement.semicolon {
+                            statements.push(statement)
+                        } else {
+                            tail = Some(expression)
+                        }
                     }
+                    _ => { statements.push(statement) }
                 }
-                _ => { statements.push(statement) }
             }
         }
         let _close = self.take()
-        return Ok(RustBlock { statements: statements, tail: tail, span: self.span_from(open.span.start) })
+        return Ok(RustBlock { statements: statements, imports: imports, tail: tail, span: self.span_from(open.span.start) })
     }
 
     fn statement_end(mut self) -> Result<bool, RustDiagnostic> {
@@ -947,13 +1045,17 @@ impl RustParser {
             let literal = self.take()
             return Ok(RustExpressionKind.Boolean(literal.text == "true"))
         }
-        if token.kind.is(RustTokenKind.Identifier) {
-            let name = self.name()?
+        if token.kind.is(RustTokenKind.Identifier) or (self.project and ["crate", "self", "super"].contains(token.text)) {
+            let name = self.path_component()?
             if self.eat("!") {
                 if name.text != "println" and name.text != "r#println" {
                     return Err(rust_unsupported(name.span, "unsupported macro"))
                 }
                 return self.println_call()
+            }
+            let mut route = [name]
+            while self.project and self.eat("::") {
+                route.push(self.path_component()?)
             }
             if self.eat("(") {
                 let mut arguments: [RustExpression] = []
@@ -963,7 +1065,13 @@ impl RustParser {
                     more = self.eat(",") and not self.at(")")
                 }
                 let _close = self.expect(")")?
+                if route.len > 1 {
+                    return Ok(RustExpressionKind.QualifiedCall(route, arguments))
+                }
                 return Ok(RustExpressionKind.Call(name, arguments))
+            }
+            if route.len > 1 {
+                return Err(rust_unsupported(name.span, "only direct calls through module paths are supported"))
             }
             return Ok(RustExpressionKind.Name(name))
         }
@@ -1007,14 +1115,14 @@ impl RustParser {
     }
 }
 
-pub fn parse_rust(source: str) -> Result<RustProgram, RustDiagnostic> {
+fn parse_rust_source(source: str, project: bool) -> Result<RustProgram, RustDiagnostic> {
     let tokens = lex_rust(source)?
-    let mut parser = RustParser { tokens: tokens, index: 0 }
-    let mut functions: [RustFunction] = []
-    while not parser.current().kind.is(RustTokenKind.End) {
-        functions.push(parser.function()?)
-    }
-    return Ok(RustProgram { functions: functions })
+    let mut parser = RustParser { tokens: tokens, index: 0, project: project }
+    return parser.program(false)
+}
+
+pub fn parse_rust(source: str) -> Result<RustProgram, RustDiagnostic> {
+    return parse_rust_source(source, false)
 }
 
 test "Rust lexer skips nested comments and keeps UTF-8 byte ranges" {
@@ -1288,8 +1396,7 @@ fn type_error(span: SourceSpan, message: str) -> RustDiagnostic {
 }
 
 fn rust_name(token: RustToken) -> str {
-    let spelling = if token.text.starts_with("r#") { token.text.slice(2, token.text.len) } else { token.text }
-    return unicode.canonical_identifier(spelling)
+    return unicode.canonical_identifier(rust_spelling(token))
 }
 
 fn target_name(prefix: str, index: i64, name: str) -> str {
@@ -1370,6 +1477,7 @@ struct TypedFunction {
 struct IntegerLiteral {
     token: RustToken
     negative: bool
+    file: i64
     value_type: i64
 }
 
@@ -1381,6 +1489,16 @@ struct RustAnalysis {
     literals: [IntegerLiteral]
     return_type: i64
     loop_depth: i64
+    project: RustProject?
+    module_id: i64
+    file: i64
+    local_imports: [LocalImport]
+}
+
+struct LocalImport {
+    key: str
+    declaration: RustImport
+    scope_end: i64
 }
 
 fn resolved_type(parents: [i64], value_type: i64) -> i64 {
@@ -1446,6 +1564,31 @@ impl RustAnalysis {
         return Ok(value.value_type)
     }
 
+    fn signature(mut self, function: RustFunction, entry: bool, module_path: str) -> Result<i64, RustDiagnostic> {
+        let name = rust_name(function.name)
+        let mut parameter_types: [i64] = []
+        for parameter in function.parameters {
+            parameter_types.push(annotated_type(parameter.annotation))
+        }
+        let return_type = match function.return_type {
+            Some(annotation) => annotated_type(annotation)
+            none => TYPE_UNIT
+        }
+        let index = self.signatures.len
+        let qualified = if module_path == "" { name } else { "{module_path}__{name}" }
+        let mut target = target_name("rust_fn", index, qualified)
+        if entry {
+            if parameter_types.len != 0 or return_type != TYPE_UNIT {
+                return Err(type_error(function.name.span, "main must have no parameters or return value"))
+            }
+            target = "main"
+        }
+        self.signatures.push(FunctionSignature {
+            source_name: name, target_name: target, parameter_types: parameter_types, return_type: return_type
+        })
+        return Ok(index)
+    }
+
     fn collect_signatures(mut self, program: RustProgram, eof: SourceSpan) -> Result<bool, RustDiagnostic> {
         let mut has_main = false
         for function in program.functions {
@@ -1455,25 +1598,9 @@ impl RustAnalysis {
                     return Err(type_error(function.name.span, "duplicate function '{name}'"))
                 }
             }
-            let mut parameter_types: [i64] = []
-            for parameter in function.parameters {
-                parameter_types.push(annotated_type(parameter.annotation))
-            }
-            let return_type = match function.return_type {
-                Some(annotation) => annotated_type(annotation)
-                none => TYPE_UNIT
-            }
-            let mut target = target_name("rust_fn", self.signatures.len, name)
-            if name == "main" {
-                if parameter_types.len != 0 or return_type != TYPE_UNIT {
-                    return Err(type_error(function.name.span, "main must have no parameters or return value"))
-                }
-                has_main = true
-                target = "main"
-            }
-            self.signatures.push(FunctionSignature {
-                source_name: name, target_name: target, parameter_types: parameter_types, return_type: return_type
-            })
+            let entry = name == "main"
+            let _signature = self.signature(function, entry, "")?
+            has_main = has_main or entry
         }
         if not has_main {
             return Err(type_error(eof, "missing fn main()"))
@@ -1529,6 +1656,20 @@ impl RustAnalysis {
 
     fn analyze_block(mut self, block: RustBlock, function_body: bool) -> Result<TypedBlock, RustDiagnostic> {
         let scope_start = self.bindings.len
+        let import_start = self.local_imports.len
+        let scope_end = import_start + block.imports.len
+        for declaration in block.imports {
+            let key = rust_name(declaration.alias)
+            for previous in self.local_imports.slice(import_start, self.local_imports.len) {
+                if previous.key == key {
+                    return Err(type_error(declaration.alias.span, "duplicate block import '{declaration.alias.text}'"))
+                }
+            }
+            self.local_imports.push(LocalImport { key: key, declaration: declaration, scope_end: scope_end })
+        }
+        for declaration in block.imports {
+            let _item = self.resolve_local(declaration.route, ITEM_ANY, scope_end, [])?
+        }
         let mut statements: [TypedStatement] = []
         let mut falls = true
         let mut exits = false
@@ -1567,6 +1708,7 @@ impl RustAnalysis {
             }
         }
         self.bindings = self.bindings.slice(0, scope_start)
+        self.local_imports = self.local_imports.slice(0, import_start)
         return Ok(TypedBlock { statements: statements, flow: Flow { falls_through: falls, exits_iteration: exits } })
     }
 
@@ -1671,33 +1813,94 @@ impl RustAnalysis {
             self.integer_variable()
         }
         let index = self.literals.len
-        self.literals.push(IntegerLiteral { token: token, negative: negative, value_type: value_type })
+        self.literals.push(IntegerLiteral { token: token, negative: negative, file: self.file, value_type: value_type })
         return TypedExpression { kind: TypedExpressionKind.Integer(index), value_type: value_type, span: span }
     }
 
-    fn analyze_call(mut self, token: RustToken, arguments: [RustExpression], span: SourceSpan) -> Result<TypedExpression, RustDiagnostic> {
+    fn resolve_local(self, route: [RustToken], wanted: i64, limit: i64, trail: [i64]) -> Result<ResolvedItem, RustDiagnostic> {
+        let token = route[0]
+        let project = self.project ?? return Err(type_error(token.span, "module path outside a crate"))
+        let mut previous: RustDiagnostic? = none
+        if token.kind.is(RustTokenKind.Identifier) {
+            let key = rust_name(token)
+            let mut index = limit
+            while index > 0 {
+                index -= 1
+                let alias = self.local_imports[index]
+                if alias.key == key {
+                    if trail.contains(index) {
+                        previous = Some(type_error(token.span, "cyclic block import of '{token.text}'"))
+                    } else {
+                        let kind = if route.len == 1 { wanted } else { ITEM_MODULE }
+                        match self.resolve_local(alias.declaration.route, kind, alias.scope_end, trail.concat([index])) {
+                            Ok(target) => {
+                                if route.len == 1 {
+                                    return Ok(target)
+                                }
+                                return self.local_resolution(project.follow(self.module_id, target.index, route, 1, wanted, []), token)
+                            }
+                            Err(error) => { previous = Some(error) }
+                        }
+                    }
+                }
+            }
+        }
+        return match self.local_resolution(project.resolve(self.module_id, route, wanted, []), token) {
+            Ok(item) => Ok(item)
+            Err(error) => Err(previous ?? error)
+        }
+    }
+
+    fn local_resolution(self, resolution: Result<ResolvedItem, ProjectIssue>, token: RustToken) -> Result<ResolvedItem, RustDiagnostic> {
+        return match resolution {
+            Ok(item) => Ok(item)
+            Err(error) => {
+                if error.file != self.file {
+                    return Err(type_error(token.span, error.diagnostic.message))
+                }
+                return Err(error.diagnostic)
+            }
+        }
+    }
+
+    fn call_target(self, route: [RustToken]) -> Result<FunctionSignature, RustDiagnostic> {
+        let token = route[0]
         let name = rust_name(token)
-        match self.lookup_binding(name) {
-            Some(_) => { return Err(type_error(token.span, "variable '{name}' is not callable")) }
+        if route.len == 1 {
+            match self.lookup_binding(name) {
+                Some(_) => { return Err(type_error(token.span, "variable '{name}' is not callable")) }
+                none => {}
+            }
+        }
+        match self.project {
+            Some(_) => {
+                let item = self.resolve_local(route, ITEM_FUNCTION, self.local_imports.len, [])?
+                return Ok(self.signatures[item.index])
+            }
             none => {}
         }
         for signature in self.signatures {
             if signature.source_name == name {
-                if signature.parameter_types.len != arguments.len {
-                    return Err(type_error(span, "wrong number of arguments for '{name}'"))
-                }
-                let mut values: [TypedExpression] = []
-                for argument in arguments {
-                    let value = self.analyze_expression(argument)?
-                    let _type = self.unify(signature.parameter_types[values.len], value.value_type, value.span)?
-                    values.push(value)
-                }
-                return Ok(TypedExpression {
-                    kind: TypedExpressionKind.Call(signature.target_name, values), value_type: signature.return_type, span: span
-                })
+                return Ok(signature)
             }
         }
         return Err(type_error(token.span, "unknown function '{name}'"))
+    }
+
+    fn analyze_call(mut self, route: [RustToken], arguments: [RustExpression], span: SourceSpan) -> Result<TypedExpression, RustDiagnostic> {
+        let signature = self.call_target(route)?
+        if signature.parameter_types.len != arguments.len {
+            return Err(type_error(span, "wrong number of arguments for '{signature.source_name}'"))
+        }
+        let mut values: [TypedExpression] = []
+        for argument in arguments {
+            let value = self.analyze_expression(argument)?
+            let _type = self.unify(signature.parameter_types[values.len], value.value_type, value.span)?
+            values.push(value)
+        }
+        return Ok(TypedExpression {
+            kind: TypedExpressionKind.Call(signature.target_name, values), value_type: signature.return_type, span: span
+        })
     }
 
     fn analyze_expression(mut self, expression: RustExpression) -> Result<TypedExpression, RustDiagnostic> {
@@ -1711,7 +1914,8 @@ impl RustAnalysis {
                 let binding = self.use_binding(token)?
                 return Ok(TypedExpression { kind: TypedExpressionKind.Name(binding.target_name), value_type: binding.value_type, span: span })
             }
-            RustExpressionKind.Call(token, arguments) => { return self.analyze_call(token, arguments, span) }
+            RustExpressionKind.Call(token, arguments) => { return self.analyze_call([token], arguments, span) }
+            RustExpressionKind.QualifiedCall(route, arguments) => { return self.analyze_call(route, arguments, span) }
             RustExpressionKind.Group(inner) => { return self.analyze_expression(inner) }
             RustExpressionKind.Unary(operator, right) => {
                 if operator.text == "-" {
@@ -1832,7 +2036,7 @@ impl AvocetGenerator {
             }
         }
         let arguments = parameters.join(", ")
-        let visibility = if function.public or signature.source_name == "main" { "pub " } else { "" }
+        let visibility = if function.public or signature.target_name == "main" { "pub " } else { "" }
         let returns = if signature.return_type == TYPE_UNIT { "" } else { " -> {self.value_type(signature.return_type)}" }
         self.line(0, "{visibility}fn {signature.target_name}({arguments}){returns} {{")
         for binding in function.parameters {
@@ -1991,7 +2195,8 @@ impl AvocetGenerator {
 pub fn convert_rust(source: str) -> Result<str, RustDiagnostic> {
     let program = parse_rust(source)?
     let mut analysis = RustAnalysis {
-        signatures: [], bindings: [], next_binding: 0, parents: [], literals: [], return_type: TYPE_UNIT, loop_depth: 0
+        signatures: [], bindings: [], next_binding: 0, parents: [], literals: [],
+        return_type: TYPE_UNIT, loop_depth: 0, project: none, module_id: 0, file: -1, local_imports: []
     }
     let eof = SourceSpan { start: source.len, end: source.len }
     let _collected = analysis.collect_signatures(program, eof)?
@@ -2005,6 +2210,30 @@ pub fn convert_rust(source: str) -> Result<str, RustDiagnostic> {
         integers.push(render_integer(literal, analysis.parents)?)
     }
 
+    return Ok(generate_avocet(analysis, functions, integers, []))
+}
+
+fn export_name(name: str, used: [str]) -> str {
+    let mut candidate = name
+    if name.starts_with("rust_fn_") or [
+        "main", "print", "assert", "test", "defer", "requires", "ensures", "invariant", "old",
+        "ffi", "none", "and", "or", "not", "std", "i8", "i16", "i32", "i64", "u8", "u16",
+        "u32", "u64", "f32", "f64", "str", "bool", "Result", "Option", "Ok", "Err", "Some",
+        "fn", "pub", "use", "as", "let", "mut", "const", "struct", "enum", "trait", "impl",
+        "if", "else", "while", "for", "in", "match", "return", "async", "await", "true", "false"
+    ].contains(name) {
+        candidate = "rust_export_{name}"
+    }
+    let base = candidate
+    let mut suffix = 2
+    while used.contains(candidate) {
+        candidate = "{base}__{suffix}"
+        suffix += 1
+    }
+    return candidate
+}
+
+fn generate_avocet(analysis: RustAnalysis, functions: [TypedFunction], integers: [str], exports: [PublicFunction]) -> str {
     let mut generator = AvocetGenerator { parents: analysis.parents, integers: integers, lines: [], next_loop: 0 }
     for function in functions {
         if generator.lines.len > 0 {
@@ -2012,8 +2241,29 @@ pub fn convert_rust(source: str) -> Result<str, RustDiagnostic> {
         }
         generator.function(function)
     }
+    let mut used: [str] = []
+    for item in exports {
+        let signature = analysis.signatures[item.index]
+        let name = export_name(item.name, used)
+        used.push(name)
+        let mut parameters: [str] = []
+        let mut arguments: [str] = []
+        for parameter in signature.parameter_types {
+            let argument = "arg_{arguments.len}"
+            arguments.push(argument)
+            parameters.push("{argument}: {value_type_name(parameter)}")
+        }
+        let declarations = parameters.join(", ")
+        let values = arguments.join(", ")
+        let result = if signature.return_type == TYPE_UNIT { "" } else { " -> {value_type_name(signature.return_type)}" }
+        let result_prefix = if signature.return_type == TYPE_UNIT { "" } else { "return " }
+        generator.line(0, "")
+        generator.line(0, "pub fn {name}({declarations}){result} {{")
+        generator.line(1, "{result_prefix}{signature.target_name}({values})")
+        generator.line(0, "}}")
+    }
     generator.line(0, "")
-    return Ok(generator.lines.join("\n"))
+    return generator.lines.join("\n")
 }
 
 fn converted(source: str) -> str {
@@ -2170,4 +2420,388 @@ test "resolve raw and canonically equivalent Rust identifiers in the same scope"
     assert code.contains("rust_fn_0_and(rust_var_1)")
     assert code.contains("let rust_var_3: i32 = (rust_var_2 + i32(1))")
     assert code.contains("print(rust_var_4)")
+}
+
+// Crate items retain their source file and module independently of the generated names.
+const ITEM_ANY: i64 = 0
+const ITEM_FUNCTION: i64 = 1
+const ITEM_MODULE: i64 = 2
+const ITEM_IMPORT: i64 = 3
+
+struct ProjectFile {
+    name: str
+    source: str
+}
+
+struct ProjectModule {
+    parent: i64
+    file: i64
+    rust_path: str
+}
+
+struct ProjectFunction {
+    module_id: i64
+    file: i64
+    function: RustFunction
+}
+
+struct ProjectSymbol {
+    owner: i64
+    file: i64
+    name: RustToken
+    key: str
+    kind: i64
+    index: i64
+    visibility: i64
+}
+
+struct ResolvedItem {
+    kind: i64
+    index: i64
+    visibility: i64
+}
+
+struct ProjectIssue {
+    file: i64
+    diagnostic: RustDiagnostic
+}
+
+struct PublicFunction {
+    name: str
+    index: i64
+}
+
+struct RustProject {
+    files: [ProjectFile]
+    modules: [ProjectModule]
+    functions: [ProjectFunction]
+    symbols: [ProjectSymbol]
+    imports: [RustImport]
+}
+
+fn rust_spelling(token: RustToken) -> str {
+    if token.text.starts_with("r#") {
+        return token.text.slice(2, token.text.len)
+    }
+    return token.text
+}
+
+fn project_issue(file: i64, span: SourceSpan, message: str) -> ProjectIssue {
+    return ProjectIssue { file: file, diagnostic: type_error(span, message) }
+}
+
+impl RustProject {
+    fn diagnostic(self, file: i64, diagnostic: RustDiagnostic) -> str {
+        let source = self.files[file]
+        return format_rust_diagnostic(source.name, source.source, diagnostic)
+    }
+
+    fn location(self, file: i64, span: SourceSpan) -> str {
+        let source = self.files[file]
+        let location = rust_source_location(source.source, span)
+        return "{source.name}:{location.line}:{location.column}"
+    }
+
+    fn read(mut self, filename: str) -> Result<(i64, RustProgram), str> {
+        let input = fs.read_text(filename)
+        let source = match input {
+            Ok(text) => text
+            Err(error) => { return Err("[E_IO] could not read Rust source: {error}") }
+        }
+        let file = self.files.len
+        self.files.push(ProjectFile { name: filename, source: source })
+        let program = match parse_rust_source(source, true) {
+            Ok(value) => value
+            Err(error) => { return Err(self.diagnostic(file, error)) }
+        }
+        return Ok((file, program))
+    }
+
+    fn declare(mut self, owner: i64, name: RustToken, kind: i64, index: i64, visibility: i64) -> Result<bool, str> {
+        let file = self.modules[owner].file
+        let key = rust_name(name)
+        for prior in self.symbols {
+            if prior.owner == owner and prior.key == key and prior.kind == kind and kind != ITEM_IMPORT {
+                let previous = self.location(prior.file, prior.name.span)
+                return Err(self.diagnostic(file, type_error(name.span, "duplicate declaration of '{name.text}'; first declared at {previous}")))
+            }
+        }
+        self.symbols.push(ProjectSymbol {
+            owner: owner, file: file, name: name, key: key, kind: kind, index: index, visibility: visibility
+        })
+        return Ok(true)
+    }
+
+    fn collect(mut self, module_id: i64, directory: str, program: RustProgram) -> Result<bool, str> {
+        let file = self.modules[module_id].file
+        for function in program.functions {
+            let index = self.functions.len
+            let _name = self.declare(module_id, function.name, ITEM_FUNCTION, index, function.visibility)?
+            self.functions.push(ProjectFunction { module_id: module_id, file: file, function: function })
+        }
+        for import in program.imports {
+            let index = self.imports.len
+            let _name = self.declare(module_id, import.alias, ITEM_IMPORT, index, import.visibility)?
+            self.imports.push(import)
+        }
+        for child in program.modules {
+            let child_id = self.modules.len
+            let _name = self.declare(module_id, child.name, ITEM_MODULE, child_id, child.visibility)?
+            let spelling = rust_spelling(child.name)
+            let child_directory = path.join(directory, spelling)
+            let parent_path = self.modules[module_id].rust_path
+            let child_path = if parent_path == "" { spelling } else { "{parent_path}__{spelling}" }
+            match child.inline {
+                Some(body) => {
+                    self.modules.push(ProjectModule { parent: module_id, file: file, rust_path: child_path })
+                    let _child = self.collect(child_id, child_directory, body)?
+                }
+                none => {
+                    let flat = path.to_native(path.join(directory, "{spelling}.rs"))
+                    let nested = path.to_native(path.join(child_directory, "mod.rs"))
+                    let has_flat = fs.exists(flat)
+                    let has_nested = fs.exists(nested)
+                    if has_flat == has_nested {
+                        let message = if has_flat { "ambiguous module" } else { "missing module" }
+                        return Err(self.diagnostic(file, type_error(child.name.span, "{message} '{spelling}'; candidates: '{flat}', '{nested}'")))
+                    }
+                    let loaded = self.read(if has_flat { flat } else { nested })?
+                    self.modules.push(ProjectModule { parent: module_id, file: loaded.0, rust_path: child_path })
+                    let _child = self.collect(child_id, child_directory, loaded.1)?
+                }
+            }
+        }
+        return Ok(true)
+    }
+
+    fn visible(self, requester: i64, symbol: ProjectSymbol) -> bool {
+        if symbol.visibility != VIS_PRIVATE {
+            return true
+        }
+        let mut ancestor = requester
+        while ancestor >= 0 and ancestor != symbol.owner {
+            ancestor = self.modules[ancestor].parent
+        }
+        return ancestor == symbol.owner
+    }
+
+    fn symbol(self, item: ProjectSymbol, wanted: i64, trail: [i64]) -> Result<ResolvedItem, ProjectIssue> {
+        if item.kind != ITEM_IMPORT {
+            return Ok(ResolvedItem { kind: item.kind, index: item.index, visibility: item.visibility })
+        }
+        if trail.contains(item.index) {
+            return Err(project_issue(item.file, item.name.span, "cyclic import of '{item.name.text}'"))
+        }
+        let declaration = self.imports[item.index]
+        let target = self.resolve(item.owner, declaration.route, wanted, trail.concat([item.index]))?
+        return Ok(ResolvedItem {
+            kind: target.kind, index: target.index, visibility: item.visibility.min(target.visibility)
+        })
+    }
+
+    fn lookup(self, requester: i64, owner: i64, name: RustToken, wanted: i64, trail: [i64]) -> Result<ResolvedItem, ProjectIssue> {
+        let key = rust_name(name)
+        let file = self.modules[requester].file
+        for symbol in self.symbols {
+            if symbol.owner == owner and symbol.key == key and symbol.kind != ITEM_IMPORT and (wanted == ITEM_ANY or symbol.kind == wanted) {
+                if not self.visible(requester, symbol) {
+                    let location = self.location(symbol.file, symbol.name.span)
+                    return Err(project_issue(file, name.span, "'{name.text}' is private; declared at {location}"))
+                }
+                return self.symbol(symbol, wanted, trail)
+            }
+        }
+        let mut import_error: ProjectIssue? = none
+        for symbol in self.symbols {
+            if symbol.owner == owner and symbol.key == key and symbol.kind == ITEM_IMPORT {
+                match self.symbol(symbol, wanted, trail) {
+                    Ok(item) => {
+                        if not self.visible(requester, symbol) {
+                            let location = self.location(symbol.file, symbol.name.span)
+                            return Err(project_issue(file, name.span, "'{name.text}' is private; declared at {location}"))
+                        }
+                        return Ok(item)
+                    }
+                    Err(error) => { import_error = Some(error) }
+                }
+            }
+        }
+        let target = if wanted == ITEM_FUNCTION { "function" } else if wanted == ITEM_MODULE { "module" } else { "item" }
+        return Err(import_error ?? project_issue(file, name.span, "unknown {target} '{name.text}'"))
+    }
+
+    fn resolve(self, requester: i64, route: [RustToken], wanted: i64, trail: [i64]) -> Result<ResolvedItem, ProjectIssue> {
+        let mut owner = requester
+        let mut index = 0
+        if route[0].text == "crate" {
+            owner = 0
+            index = 1
+        } else if route[0].text == "self" {
+            index = 1
+        } else {
+            while index < route.len and route[index].text == "super" {
+                owner = self.modules[owner].parent
+                if owner < 0 {
+                    return Err(project_issue(self.modules[requester].file, route[index].span, "super denotes a module above the crate root"))
+                }
+                index += 1
+            }
+        }
+        if index == route.len {
+            if wanted == ITEM_FUNCTION {
+                return Err(project_issue(self.modules[requester].file, route[index - 1].span, "expected a function, found a module"))
+            }
+            return Ok(ResolvedItem { kind: ITEM_MODULE, index: owner, visibility: VIS_PUBLIC })
+        }
+        return self.follow(requester, owner, route, index, wanted, trail)
+    }
+
+    fn follow(self, requester: i64, start: i64, route: [RustToken], first: i64, wanted: i64, trail: [i64]) -> Result<ResolvedItem, ProjectIssue> {
+        let mut owner = start
+        let mut index = first
+        while index < route.len - 1 {
+            let next = self.lookup(requester, owner, route[index], ITEM_MODULE, trail)?
+            owner = next.index
+            index += 1
+        }
+        return self.lookup(requester, owner, route[index], wanted, trail)
+    }
+
+    fn validate_imports(self) -> Result<bool, str> {
+        for symbol in self.symbols {
+            if symbol.kind == ITEM_IMPORT {
+                let target = match self.symbol(symbol, ITEM_ANY, []) {
+                    Ok(value) => value
+                    Err(error) => { return Err(self.diagnostic(error.file, error.diagnostic)) }
+                }
+                if target.visibility < symbol.visibility {
+                    return Err(self.diagnostic(symbol.file, type_error(symbol.name.span, "cannot re-export '{symbol.name.text}' with broader visibility")))
+                }
+                for kind in [ITEM_FUNCTION, ITEM_MODULE] {
+                    match self.symbol_in_namespace(symbol, kind) {
+                        Some(item) => {
+                            if item.visibility < symbol.visibility {
+                                return Err(self.diagnostic(symbol.file, type_error(symbol.name.span, "cannot re-export '{symbol.name.text}' with broader visibility")))
+                            }
+                            for prior in self.symbols {
+                                if prior.owner == symbol.owner and prior.key == symbol.key and
+                                    (prior.kind != ITEM_IMPORT or prior.index < symbol.index) {
+                                    match self.symbol_in_namespace(prior, kind) {
+                                        Some(_) => {
+                                            let previous = self.location(prior.file, prior.name.span)
+                                            return Err(self.diagnostic(symbol.file, type_error(symbol.name.span, "duplicate declaration of '{symbol.name.text}'; first declared at {previous}")))
+                                        }
+                                        none => {}
+                                    }
+                                }
+                            }
+                        }
+                        none => {}
+                    }
+                }
+            }
+        }
+        return Ok(true)
+    }
+
+    fn symbol_in_namespace(self, symbol: ProjectSymbol, kind: i64) -> ResolvedItem? {
+        if symbol.kind != kind and symbol.kind != ITEM_IMPORT {
+            return none
+        }
+        return match self.symbol(symbol, kind, []) {
+            Ok(item) => Some(item)
+            Err(_) => none
+        }
+    }
+
+    fn public_functions(self, module_id: i64, prefix: str, chain: [i64], exports: mut [PublicFunction]) -> Result<bool, str> {
+        // Collect local exports first so a root API keeps its spelling if a flattened path collides.
+        for symbol in self.symbols {
+            if symbol.owner == module_id and symbol.visibility == VIS_PUBLIC {
+                match self.symbol_in_namespace(symbol, ITEM_FUNCTION) {
+                    Some(item) => {
+                        let spelling = rust_spelling(symbol.name)
+                        exports.push(PublicFunction {
+                            name: "{prefix}{spelling}", index: item.index
+                        })
+                    }
+                    none => {}
+                }
+            }
+        }
+        for symbol in self.symbols {
+            if symbol.owner == module_id and symbol.visibility == VIS_PUBLIC {
+                match self.symbol_in_namespace(symbol, ITEM_MODULE) {
+                    Some(item) => {
+                        if chain.contains(item.index) {
+                            return Err(self.diagnostic(symbol.file, rust_unsupported(symbol.name.span, "cyclic public module re-exports cannot be flattened")))
+                        }
+                        let spelling = rust_spelling(symbol.name)
+                        let _child = self.public_functions(item.index, "{prefix}{spelling}__", chain.concat([item.index]), exports)?
+                    }
+                    none => {}
+                }
+            }
+        }
+        return Ok(true)
+    }
+}
+
+pub fn convert_rust_crate(root: str, library: bool) -> Result<str, str> {
+    let mut project = RustProject { files: [], modules: [], functions: [], symbols: [], imports: [] }
+    let loaded = project.read(root)?
+    project.modules.push(ProjectModule { parent: -1, file: loaded.0, rust_path: "" })
+    let parent = path.parent(root) ?? "."
+    let directory = if path.separator() == "\\" and parent.len == 2 and parent.ends_with(":") { "{parent}." } else { parent }
+    let _items = project.collect(0, directory, loaded.1)?
+    let _imports = project.validate_imports()?
+
+    let mut analysis = RustAnalysis {
+        signatures: [], bindings: [], next_binding: 0, parents: [], literals: [],
+        return_type: TYPE_UNIT, loop_depth: 0, project: Some(project), module_id: 0, file: 0, local_imports: []
+    }
+    let mut entry = -1
+    if not library {
+        let end = project.files[0].source.len
+        let span = SourceSpan { start: end, end: end }
+        let main_name = RustToken { kind: RustTokenKind.Identifier, text: "main", span: span }
+        match project.resolve(0, [main_name], ITEM_FUNCTION, []) {
+            Ok(item) => { entry = item.index }
+            Err(_) => { return Err(project.diagnostic(0, type_error(span, "missing fn main()"))) }
+        }
+    }
+    for item in project.functions {
+        let module_path = project.modules[item.module_id].rust_path
+        match analysis.signature(item.function, analysis.signatures.len == entry, module_path) {
+            Ok(_) => {}
+            Err(error) => { return Err(project.diagnostic(item.file, error)) }
+        }
+    }
+
+    let mut functions: [TypedFunction] = []
+    for item in project.functions {
+        analysis.module_id = item.module_id
+        analysis.file = item.file
+        let signature = analysis.signatures[functions.len]
+        match analysis.analyze_function(item.function, signature) {
+            Ok(typed) => {
+                let mut internal = typed
+                internal.public = false
+                functions.push(internal)
+            }
+            Err(error) => { return Err(project.diagnostic(item.file, error)) }
+        }
+    }
+    let mut integers: [str] = []
+    for literal in analysis.literals {
+        match render_integer(literal, analysis.parents) {
+            Ok(text) => { integers.push(text) }
+            Err(error) => { return Err(project.diagnostic(literal.file, error)) }
+        }
+    }
+    let mut exports: [PublicFunction] = []
+    if library {
+        let _exports = project.public_functions(0, "", [0], exports)?
+    }
+    return Ok(generate_avocet(analysis, functions, integers, exports))
 }

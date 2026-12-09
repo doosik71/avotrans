@@ -9,3 +9,5 @@ default-member = "avotrans"
 
 [dependencies]
 avotrans_syntax = { path = "packages/syntax" }
+avotrans_cargo = { path = "packages/cargo" }
+avotrans_platform = { path = "packages/platform" }

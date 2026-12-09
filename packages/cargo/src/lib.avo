@@ -1,0 +1,278 @@
+use std.fs
+use std.path
+
+struct CargoTarget {
+    name: str
+    file: str
+    edition: str
+    library: bool
+}
+
+struct CargoPackage {
+    name: str
+    edition: str
+    build: str
+    autolib: bool
+    autobins: bool
+    targets: [CargoTarget]
+}
+
+fn manifest_line(line: str) -> str {
+    let mut quote = ""
+    let mut escaped = false
+    let mut offset = 0
+    for character in line.chars() {
+        if escaped {
+            escaped = false
+        } else if quote == "\"" and character == "\\" {
+            escaped = true
+        } else if quote == character {
+            quote = ""
+        } else if quote == "" {
+            if character == "#" {
+                return line.slice(0, offset).trim()
+            }
+            if character == "\"" or character == "'" {
+                quote = character
+            }
+        }
+        offset += character.len
+    }
+    return line.trim()
+}
+
+fn manifest_string(value: str, location: str) -> Result<str, str> {
+    let literal = value.starts_with("'") and value.ends_with("'")
+    let basic = value.starts_with("\"") and value.ends_with("\"")
+    if value.len < 2 or (not literal and not basic) {
+        return Err("{location}: [E_UNSUPPORTED] expected a quoted Cargo string")
+    }
+    let body = value.slice(1, value.len - 1)
+    if literal {
+        return Ok(body)
+    }
+    let mut result: [str] = []
+    let mut escaped = false
+    for character in body.chars() {
+        if escaped {
+            if character != "\\" and character != "\"" {
+                return Err("{location}: [E_UNSUPPORTED] unsupported escape in Cargo target setting")
+            }
+            result.push(character)
+            escaped = false
+        } else if character == "\\" {
+            escaped = true
+        } else if character == "\"" {
+            return Err("{location}: [E_SYNTAX] unexpected quote in Cargo target setting")
+        } else {
+            result.push(character)
+        }
+    }
+    if escaped {
+        return Err("{location}: [E_SYNTAX] incomplete Cargo string escape")
+    }
+    return Ok(result.join(""))
+}
+
+fn manifest_boolean(value: str, location: str) -> Result<bool, str> {
+    if value == "true" or value == "false" {
+        return Ok(value == "true")
+    }
+    return Err("{location}: [E_SYNTAX] expected true or false in Cargo setting")
+}
+
+fn read_manifest(manifest: str, source: str) -> Result<CargoPackage, str> {
+    let mut package = CargoPackage { name: "", edition: "", build: "", autolib: true, autobins: true, targets: [] }
+    let mut section = ""
+    let mut number = 0
+    for raw in source.lines() {
+        number += 1
+        let location = "{manifest}:{number}:1"
+        let line = manifest_line(raw)
+        let header = if line.starts_with("[") { line.replace(" ", "").replace("\t", "") } else { "" }
+        if header == "[package]" {
+            section = "package"
+        } else if header == "[lib]" or header == "[[bin]]" {
+            section = "target"
+            package.targets.push(CargoTarget { name: "", file: "", edition: "", library: header == "[lib]" })
+        } else if header != "" {
+            section = ""
+        } else if section != "" {
+            match line.find("=") {
+                Some(equals) => {
+                    let key = line.slice(0, equals).trim()
+                    let value = line.slice(equals + 1, line.len).trim()
+                    if section == "package" {
+                        match key {
+                            "name" => { package.name = manifest_string(value, location)? }
+                            "edition" => { package.edition = manifest_string(value, location)? }
+                            "autolib" => { package.autolib = manifest_boolean(value, location)? }
+                            "autobins" => { package.autobins = manifest_boolean(value, location)? }
+                            "build" => {
+                                package.build = if value == "false" { "disabled" } else { "enabled" }
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        let index = package.targets.len - 1
+                        let mut target = package.targets[index]
+                        match key {
+                            "name" => { target.name = manifest_string(value, location)? }
+                            "path" => { target.file = manifest_string(value, location)? }
+                            "edition" => { target.edition = manifest_string(value, location)? }
+                            "proc-macro" => {
+                                if manifest_boolean(value, location)? {
+                                    return Err("{location}: [E_UNSUPPORTED] procedural macro targets are unsupported")
+                                }
+                            }
+                            "crate-type" => {
+                                let types = value.replace(" ", "").replace("'", "\"")
+                                if not ["[\"lib\"]", "[\"rlib\"]"].contains(types) {
+                                    return Err("{location}: [E_UNSUPPORTED] only ordinary Rust libraries are supported")
+                                }
+                            }
+                            "required-features" => {
+                                if value.replace(" ", "") != "[]" {
+                                    return Err("{location}: [E_UNSUPPORTED] target feature selection is unsupported")
+                                }
+                            }
+                            _ => {}
+                        }
+                        package.targets[index] = target
+                    }
+                }
+                none => {}
+            }
+        }
+    }
+    if package.name == "" {
+        return Err("{manifest}: [E_UNSUPPORTED] expected a Cargo manifest with a named [package]")
+    }
+    return Ok(package)
+}
+
+fn has_target(targets: [CargoTarget], candidate: CargoTarget) -> bool {
+    for target in targets {
+        if target.library == candidate.library and (target.name == candidate.name or target.file == candidate.file) {
+            return true
+        }
+    }
+    return false
+}
+
+fn target_file(directory: str, file: str) -> str {
+    return path.to_native(path.join(directory, file))
+}
+
+fn defaults(package: CargoPackage, directory: str) -> Result<[CargoTarget], str> {
+    let mut targets = package.targets
+    let mut index = 0
+    while index < targets.len {
+        let mut target = targets[index]
+        if target.library {
+            if target.name == "" {
+                target.name = package.name.replace("-", "_")
+            }
+            if target.file == "" {
+                target.file = "src/lib.rs"
+            }
+        } else {
+            if target.name == "" {
+                return Err("[E_SYNTAX] [[bin]] requires a target name")
+            }
+            if target.file == "" {
+                let flat = "src/bin/{target.name}.rs"
+                let nested = "src/bin/{target.name}/main.rs"
+                if target.name == package.name and fs.is_file(target_file(directory, "src/main.rs")) {
+                    target.file = "src/main.rs"
+                } else if fs.is_file(target_file(directory, nested)) and not fs.is_file(target_file(directory, flat)) {
+                    target.file = nested
+                } else {
+                    target.file = flat
+                }
+            }
+        }
+        if target.edition == "" {
+            target.edition = package.edition
+        }
+        targets[index] = target
+        index += 1
+    }
+    let default_library = CargoTarget {
+        name: package.name.replace("-", "_"), file: "src/lib.rs", edition: package.edition, library: true
+    }
+    let default_binary = CargoTarget {
+        name: package.name, file: "src/main.rs", edition: package.edition, library: false
+    }
+    let mut has_library = false
+    for target in targets {
+        has_library = has_library or target.library
+    }
+    if package.autolib and not has_library and fs.is_file(target_file(directory, default_library.file)) {
+        targets.push(default_library)
+    }
+    if package.autobins {
+        if not has_target(targets, default_binary) and fs.is_file(target_file(directory, default_binary.file)) {
+            targets.push(default_binary)
+        }
+        let bin_directory = target_file(directory, "src/bin")
+        if fs.is_dir(bin_directory) {
+            let listing = fs.list_dir(bin_directory)
+            let entries = match listing {
+                Ok(value) => value
+                Err(error) => { return Err("[E_IO] could not read Cargo targets: {error}") }
+            }
+            for entry in entries {
+                let mut candidate = "src/bin/{entry}/main.rs"
+                let mut name = entry
+                if entry.ends_with(".rs") {
+                    candidate = "src/bin/{entry}"
+                    name = path.stem(entry) ?? entry
+                }
+                let automatic = CargoTarget { name: name, file: candidate, edition: package.edition, library: false }
+                if not has_target(targets, automatic) and fs.is_file(target_file(directory, candidate)) {
+                    targets.push(automatic)
+                }
+            }
+        }
+    }
+    return Ok(targets)
+}
+
+// selector is auto, lib, or bin. A bin name is used only with a Cargo manifest.
+pub fn select_target(manifest: str, selector: str, bin: str) -> Result<(str, str, bool), str> {
+    let read = fs.read_text(manifest)
+    let source = match read {
+        Ok(text) => text
+        Err(error) => { return Err("[E_IO] could not read Cargo manifest: {error}") }
+    }
+    let package = read_manifest(manifest, source)?
+    let parent = path.parent(manifest) ?? "."
+    let directory = if path.separator() == "\\" and parent.len == 2 and parent.ends_with(":") { "{parent}." } else { parent }
+    if package.build == "enabled" or (package.build == "" and fs.is_file(target_file(directory, "build.rs"))) {
+        return Err("{manifest}: [E_UNSUPPORTED] Cargo build scripts are unsupported")
+    }
+    let targets = defaults(package, directory)?
+    let mut matches: [CargoTarget] = []
+    let mut options: [str] = []
+    for target in targets {
+        let label = if target.library { "--lib" } else { "--bin {target.name}" }
+        options.push(label)
+        if selector == "auto" or (selector == "lib" and target.library) or
+            (selector == "bin" and not target.library and (bin == "" or bin == target.name)) {
+            matches.push(target)
+        }
+    }
+    if matches.len != 1 {
+        let available = options.join(", ")
+        if matches.len == 0 {
+            return Err("[E_ARGS] no matching Cargo target in '{manifest}'; available: {available}")
+        }
+        return Err("[E_ARGS] select a Cargo target in '{manifest}' with --lib or --bin NAME; available: {available}")
+    }
+    let selected = matches[0]
+    if selected.edition != "2021" {
+        return Err("{manifest}: [E_UNSUPPORTED] the selected target must use Rust 2021")
+    }
+    return Ok((target_file(directory, selected.file), selected.name.replace("-", "_"), selected.library))
+}

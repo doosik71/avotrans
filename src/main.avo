@@ -1,4 +1,6 @@
 use avotrans_syntax as syntax
+use avotrans_cargo as cargo
+use avotrans_platform as platform
 use std.env
 use std.fs
 use std.io
@@ -82,6 +84,117 @@ fn convert_file(input: str, output: str) -> str {
     return ""
 }
 
+fn directory_destination(output: str) -> str {
+    let separator = path.separator()
+    let mut native = path.to_native(output)
+    while native.len > 1 and native.ends_with(separator) {
+        native = native.slice(0, native.len - 1)
+    }
+    return native
+}
+
+fn package_name(name: str) -> str {
+    let normalized = name.replace("-", "_")
+    if normalized == "" or normalized == "std" {
+        return "avotrans_generated"
+    }
+    for c in normalized.chars() {
+        if not (c == "_" or (c >= "a" and c <= "z") or (c >= "A" and c <= "Z") or (c >= "0" and c <= "9")) {
+            return "avotrans_generated"
+        }
+    }
+    return normalized
+}
+
+fn filesystem_error(result: Result<(), str>) -> str {
+    return match result {
+        Ok(_) => ""
+        Err(error) => error
+    }
+}
+
+fn write_staged_package(directory: str, name: str, library: bool, code: str) -> str {
+    let source = path.to_native(path.join(directory, "src"))
+    let created = filesystem_error(fs.create_dir(source))
+    if created != "" {
+        return created
+    }
+    let manifest = "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2026\"\n"
+    let manifest_path = path.to_native(path.join(directory, "Avocet.toml"))
+    let written = filesystem_error(fs.write_text(manifest_path, manifest))
+    if written != "" {
+        return written
+    }
+    let entry = if library { "lib.avo" } else { "main.avo" }
+    return filesystem_error(fs.write_text(path.to_native(path.join(source, entry)), code))
+}
+
+fn report_cleanup(error: str) {
+    if error != "" and not error.starts_with("NotFound: ") {
+        io.eprintln("[E_IO] could not clean up package staging: {error}")
+    }
+}
+
+fn publish_package(output: str, name: str, library: bool, code: str) -> str {
+    let reserved = reserve_output_temp(output)
+    let reservation = match reserved {
+        Ok(filename) => filename
+        Err(error) => { return "[E_IO] could not reserve package staging: {error}" }
+    }
+    defer report_cleanup(filesystem_error(fs.remove_file(reservation)))
+    let staged = "{reservation}.stage"
+    if not platform.reserve_directory(staged) {
+        return "[E_IO] could not reserve staging directory '{staged}'"
+    }
+    let write_error = write_staged_package(staged, name, library, code)
+    if write_error != "" {
+        report_cleanup(filesystem_error(fs.remove_dir_all(staged)))
+        return "[E_IO] could not write package '{output}': {write_error}"
+    }
+    if not platform.publish_directory(staged, output) {
+        report_cleanup(filesystem_error(fs.remove_dir_all(staged)))
+        if fs.exists(output) {
+            return "[E_OUTPUT_EXISTS] output already exists: {output}"
+        }
+        return "[E_IO] could not publish package '{output}' without replacing an existing path"
+    }
+    return ""
+}
+
+fn is_manifest(input: str) -> bool {
+    let filename = path.file_name(input) ?? ""
+    return filename.to_lower() == "cargo.toml"
+}
+
+fn convert_package(input: str, requested_output: str, selector: str, bin: str) -> str {
+    if fs.exists(requested_output) {
+        return "[E_OUTPUT_EXISTS] output already exists: {requested_output}"
+    }
+    let output = directory_destination(requested_output)
+    let mut root = input
+    let root_name = path.stem(input) ?? ""
+    let mut name = package_name(root_name)
+    let mut library = selector == "lib"
+    if is_manifest(input) {
+        let selected = cargo.select_target(input, selector, bin)
+        match selected {
+            Ok(target) => {
+                root = target.0
+                name = package_name(target.1)
+                library = target.2
+            }
+            Err(error) => { return error }
+        }
+    } else if bin != "" {
+        return "[E_ARGS] --bin NAME requires a Cargo.toml input"
+    }
+    let conversion = syntax.convert_rust_crate(root, library)
+    return match conversion {
+        Ok(code) => publish_package(output, name, library, code)
+        Err(error) => error
+    }
+}
+
 fn valid_arguments(args: [str]) -> bool {
     if args.len != 4 or args[2] != "-o" {
         return false
@@ -93,13 +206,26 @@ fn valid_arguments(args: [str]) -> bool {
 
 pub fn main() -> i32 {
     let args = env.args()
-    if not valid_arguments(args) {
-        io.eprintln("[E_ARGS] Usage: avotrans input.rs -o output.avo")
-        return 2
+    let mut failure = ""
+    if valid_arguments(args) {
+        if is_manifest(args[1]) {
+            failure = convert_package(args[1], args[3], "auto", "")
+        } else {
+            failure = convert_file(args[1], args[3])
+        }
+    } else if args.len == 5 and ["--crate", "--lib", "--bin"].contains(args[1]) and valid_arguments(args.slice(1, 5)) {
+        let selector = if args[1] == "--lib" { "lib" } else if args[1] == "--bin" { "bin" } else { "auto" }
+        failure = convert_package(args[2], args[4], selector, "")
+    } else if args.len == 6 and args[1] == "--bin" and args[2] != "" and valid_arguments(args.slice(2, 6)) {
+        failure = convert_package(args[3], args[5], "bin", args[2])
+    } else {
+        failure = "[E_ARGS] Usage: avotrans input.rs -o output.avo\n       avotrans [--crate|--lib|--bin [NAME]] ROOT.rs|Cargo.toml -o PACKAGE_DIR"
     }
-    let failure = convert_file(args[1], args[3])
     if failure != "" {
         io.eprintln(failure)
+        if failure.starts_with("[E_ARGS]") {
+            return 2
+        }
         return 1
     }
     return 0

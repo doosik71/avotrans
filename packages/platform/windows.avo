@@ -1,0 +1,20 @@
+use std.fs
+
+pub fn reserve_directory(directory: str) -> bool {
+    // The caller holds an exclusively created sibling reservation file.
+    if fs.exists(directory) {
+        return false
+    }
+    return match fs.create_dir(directory) {
+        Ok(_) => true
+        Err(_) => false
+    }
+}
+
+pub fn publish_directory(staged: str, destination: str) -> bool {
+    // The Windows runtime uses MoveFileExW without replacement flags.
+    return match fs.rename_new(staged, destination) {
+        Ok(_) => true
+        Err(_) => false
+    }
+}

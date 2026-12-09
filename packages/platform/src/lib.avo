@@ -1,0 +1,11 @@
+use c "unistd.h" as libc
+
+pub fn reserve_directory(directory: str) -> bool {
+    // 0700 leaves the staging directory private while we write the package.
+    return ffi { libc.mkdir(directory.as_c_str(), 448) } == 0
+}
+
+pub fn publish_directory(staged: str, destination: str) -> bool {
+    // AT_FDCWD and RENAME_NOREPLACE make publication a single no-clobber operation.
+    return ffi { libc.renameat2(-100, staged.as_c_str(), -100, destination.as_c_str(), 1) } == 0
+}
